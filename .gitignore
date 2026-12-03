@@ -1,0 +1,6 @@
+/target
+**/*.rs.bk
+*.wav
+!tests/fixtures/**/*.wav
+.DS_Store
+Thumbs.db

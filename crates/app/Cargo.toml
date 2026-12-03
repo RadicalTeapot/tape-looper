@@ -1,0 +1,18 @@
+[package]
+name = "app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "tape-looper"
+path = "src/main.rs"
+
+[dependencies]
+engine = { path = "../engine" }
+backend = { path = "../backend" }
+session = { path = "../session" }
+
+[lints]
+workspace = true
