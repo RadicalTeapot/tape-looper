@@ -18,32 +18,38 @@
 //!
 //! - [`NullBackend`]: no hardware. A timer thread calls the callback at real-time pace with silent
 //!   input. Runs on every OS; used for running without a device and for tests.
-//! - **Windows (POC 1, next):** WASAPI shared mode through `cpal`, with the input and output devices chosen
-//!   by the user. They are separate streams with separate callbacks, joined by the two-clock bridge: a
-//!   lock-free ring plus an always-on sinc resampler whose ratio is steered by how full the ring is.
-//!   That absorbs the drift between the two devices' clocks and any difference in their nominal rates.
-//!   The callback runs on the output device's thread. The bridge is internal to this crate and done
-//!   (step 2); its tests run 30 simulated minutes of drifting clocks on any OS. The WASAPI streams
-//!   come next.
+//! - [`WasapiBackend`] (Windows): WASAPI shared mode through `cpal`, with the input and output devices
+//!   chosen by the user. They are separate streams with separate callbacks, joined by the two-clock
+//!   bridge: a lock-free ring plus an always-on sinc resampler whose ratio is steered by how full the
+//!   ring is. That absorbs the drift between the two devices' clocks and any difference in their
+//!   nominal rates. The app's [`Process`] runs on the output device's thread. Dropouts are counted from
+//!   WASAPI's capture discontinuity flag (input) and from gaps in the playback timestamps (output).
+//!   Latency is measured from the callbacks' timestamps plus the time spent in the bridge.
 //! - **Linux (POC 1, after Windows):** one duplex PipeWire node built on `pw_filter`, with input and
 //!   output ports processed in the same callback on the graph's clock, so there is no drift to correct.
 //!   Fallback: the JACK API served by pipewire-jack.
 //!
 //! See `docs/SPEC.md`, "Audio I/O".
 
-// The two-clock bridge is pure Rust so its tests run on any OS. Only the WASAPI backend (POC 1, step 3)
-// uses it; until then, and on other OSes, it is only exercised by tests.
-#[allow(dead_code)]
+// The two-clock bridge and the per-callback duplex code are pure Rust, so their tests run on any OS.
+// Only the WASAPI backend uses them.
+#[cfg(any(windows, test))]
 mod bridge;
+#[cfg(any(windows, test))]
+mod duplex;
 mod null;
 mod process;
 mod stream;
 mod types;
+#[cfg(windows)]
+mod wasapi;
 
 pub use null::NullBackend;
 pub use process::{MAX_CHANNELS, Process};
 pub use stream::{Health, Latency, RunningStream, StreamState};
 pub use types::{DeviceChoice, DeviceId, DeviceInfo, Direction, StreamConfig, StreamInfo};
+#[cfg(windows)]
+pub use wasapi::WasapiBackend;
 
 use std::fmt;
 

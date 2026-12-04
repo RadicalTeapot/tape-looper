@@ -29,8 +29,9 @@ impl Latency {
 pub enum StreamState {
     /// Audio is flowing.
     Running,
-    /// A device disappeared (for example, a USB interface was unplugged). Audio has stopped; start a
-    /// new stream to recover.
+    /// A device disappeared (for example, a USB interface was unplugged). If it was the output, audio
+    /// has stopped; if it was the input, audio runs on with silent inputs. Start a new stream to
+    /// recover.
     DeviceLost(Direction),
 }
 
@@ -123,6 +124,22 @@ impl Monitor {
         monitor
     }
 
+    /// Sets the time one nominal block lasts, once the block size is known.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn set_budget(&self, budget: Duration) {
+        self.budget_us.store(micros(budget), Ordering::Relaxed);
+    }
+
+    /// Flags a lost device.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn set_device_lost(&self, direction: Direction) {
+        let code = match direction {
+            Direction::Input => 1,
+            Direction::Output => 2,
+        };
+        self.state.store(code, Ordering::Relaxed);
+    }
+
     /// Counts one process call that took `elapsed`.
     pub(crate) fn record_callback(&self, elapsed: Duration) {
         self.callbacks.fetch_add(1, Ordering::Relaxed);
@@ -136,16 +153,19 @@ impl Monitor {
     }
 
     /// Counts one time the output side found too little input in the ring.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn record_ring_underrun(&self) {
         self.ring_underruns.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Counts one time the input side found the ring full.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn record_ring_overflow(&self) {
         self.ring_overflows.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Publishes the ring's fill and the current drift estimate.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn set_ring_status(&self, fill_frames: usize, drift_ppm: f64) {
         self.ring_fill_frames.store(
             u32::try_from(fill_frames).unwrap_or(u32::MAX),
