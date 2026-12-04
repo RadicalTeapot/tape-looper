@@ -170,7 +170,7 @@ Rust, with a backend-agnostic engine crate, egui for the custom-drawn UI, and th
 
 The UI and the worker can stall without the audio stalling: they only ever hand the engine ready-made things through queues.
 
-- **Audio thread** (owned by the backend) runs `Engine::process(inputs, outputs, frames)` and owns every track and tape. It never allocates, locks, logs or does I/O; debug builds enforce this with `assert_no_alloc`.
+- **Audio thread** (owned by the backend) runs `Engine::process(inputs, outputs)` and owns every track and tape. It never allocates, locks, logs or does I/O; debug builds enforce this with `assert_no_alloc`.
 - **UI thread** (egui) draws at display rate and sends commands. It reads engine state but never touches a tape.
 - **Worker thread** keeps a pool of empty tape chunks topped up, frees buffers the engine retires, reads and writes files, and renders exports.
 

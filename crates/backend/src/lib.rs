@@ -1,16 +1,102 @@
 //! Audio I/O for each platform, behind one interface.
 //!
 //! The backend opens the audio devices, runs the audio thread and calls a process callback with planar
-//! input and output buffers once per block. It knows nothing about tracks or tapes; the app passes in a
-//! callback that runs the engine.
+//! input and output buffers once per block. It knows nothing about tracks or tapes: the app hands it a
+//! [`Process`] that runs the engine.
 //!
-//! Platforms (see `docs/SPEC.md`, "Audio I/O"):
+//! # How the app uses it
 //!
-//! - **Linux:** one duplex PipeWire node built on `pw_filter`, with input and output ports processed in the
-//!   same callback on the graph's clock. Fallback: the JACK API served by pipewire-jack.
-//! - **Windows:** WASAPI shared mode through `cpal`, with the input and output devices chosen by the user.
-//!   Input and output callbacks are joined by a lock-free ring, with an adaptive resampler on the input
-//!   when the two devices run on different clocks.
+//! 1. List devices with [`AudioBackend::devices`] and let the user pick.
+//! 2. Call [`AudioBackend::start`] with a [`StreamConfig`] and a `build` closure. The backend opens the
+//!    devices, agrees a sample rate and block size, and calls `build` once with the resulting
+//!    [`StreamInfo`], off the audio thread, so the engine can be allocated at the right size. Then audio
+//!    starts and the returned [`Process`] is called once per block.
+//! 3. Keep the [`RunningStream`]. Read [`RunningStream::latency`] to place overdubs and
+//!    [`RunningStream::health`] for the readout. Drop it to stop audio.
 //!
-//! The backend also reports input and output latency, which the engine uses to place overdubs where the
-//! player heard them.
+//! # Backends
+//!
+//! - [`NullBackend`]: no hardware. A timer thread calls the callback at real-time pace with silent
+//!   input. Runs on every OS; used for running without a device and for tests.
+//! - **Windows (POC 1, next):** WASAPI shared mode through `cpal`, with the input and output devices chosen
+//!   by the user. They are separate streams with separate callbacks, joined by a lock-free ring. An
+//!   adaptive resampler on the input, steered by how full the ring is, absorbs the drift between the two
+//!   devices' clocks. The callback runs on the output device's thread.
+//! - **Linux (POC 1, after Windows):** one duplex PipeWire node built on `pw_filter`, with input and
+//!   output ports processed in the same callback on the graph's clock, so there is no drift to correct.
+//!   Fallback: the JACK API served by pipewire-jack.
+//!
+//! See `docs/SPEC.md`, "Audio I/O".
+
+mod null;
+mod process;
+mod stream;
+mod types;
+
+pub use null::NullBackend;
+pub use process::{MAX_CHANNELS, Process};
+pub use stream::{Health, Latency, RunningStream, StreamState};
+pub use types::{DeviceChoice, DeviceId, DeviceInfo, Direction, StreamConfig, StreamInfo};
+
+use std::fmt;
+
+/// The closure the app passes to [`AudioBackend::start`]: given what the backend agreed, it builds the
+/// [`Process`] that will run on the audio thread. Called once, before audio starts, so it may allocate.
+pub type BuildProcess<'a> = Box<dyn FnOnce(&StreamInfo) -> Box<dyn Process> + 'a>;
+
+/// One audio system: WASAPI on Windows, PipeWire on Linux, or [`NullBackend`] anywhere.
+pub trait AudioBackend {
+    /// Input and output devices the user can pick. Empty on Linux, where the app is one PipeWire node
+    /// and its ports are patched in the PipeWire graph instead.
+    fn devices(&self) -> Result<Vec<DeviceInfo>, BackendError>;
+
+    /// Opens the devices, agrees a sample rate and block size, calls `build` once with what was agreed,
+    /// then starts audio and calls the returned [`Process`] once per block on the audio thread.
+    ///
+    /// `build` runs on the calling thread before audio starts, so it may allocate.
+    fn start(
+        &self,
+        config: &StreamConfig,
+        build: BuildProcess<'_>,
+    ) -> Result<RunningStream, BackendError>;
+}
+
+/// Why a backend could not list devices or start a stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BackendError {
+    /// The chosen device is not there (unplugged, or a stale ID from the config file).
+    DeviceNotFound(DeviceId),
+    /// The device or backend cannot do what was asked (channel count, sample rate, period).
+    Unsupported(String),
+    /// The operating system's audio service reported an error.
+    Device(String),
+}
+
+impl fmt::Display for BackendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DeviceNotFound(id) => write!(f, "audio device not found: {}", id.as_str()),
+            Self::Unsupported(what) => write!(f, "not supported: {what}"),
+            Self::Device(message) => write!(f, "audio device error: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for BackendError {}
+
+/// Checks the channel counts every backend has to honour.
+fn check_channels(config: &StreamConfig) -> Result<(), BackendError> {
+    if config.input_channels > MAX_CHANNELS {
+        return Err(BackendError::Unsupported(format!(
+            "{} input channels (at most {MAX_CHANNELS})",
+            config.input_channels
+        )));
+    }
+    if config.output_channels == 0 || config.output_channels > MAX_CHANNELS {
+        return Err(BackendError::Unsupported(format!(
+            "{} output channels (1 to {MAX_CHANNELS})",
+            config.output_channels
+        )));
+    }
+    Ok(())
+}

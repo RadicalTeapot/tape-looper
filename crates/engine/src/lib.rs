@@ -1,7 +1,7 @@
 //! The tape engine: tracks, tapes, voices, parameters and all DSP.
 //!
 //! This crate has no I/O, no UI and no platform code. It is driven by a single call per audio block,
-//! `Engine::process(inputs, outputs, frames)`, made from the audio thread by whichever backend is running,
+//! `Engine::process(inputs, outputs)`, made from the audio thread by whichever backend is running,
 //! or from an offline renderer when exporting. Because of that, everything here is testable without audio
 //! hardware.
 //!
