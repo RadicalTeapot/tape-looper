@@ -19,15 +19,22 @@
 //! - [`NullBackend`]: no hardware. A timer thread calls the callback at real-time pace with silent
 //!   input. Runs on every OS; used for running without a device and for tests.
 //! - **Windows (POC 1, next):** WASAPI shared mode through `cpal`, with the input and output devices chosen
-//!   by the user. They are separate streams with separate callbacks, joined by a lock-free ring. An
-//!   adaptive resampler on the input, steered by how full the ring is, absorbs the drift between the two
-//!   devices' clocks. The callback runs on the output device's thread.
+//!   by the user. They are separate streams with separate callbacks, joined by the two-clock bridge: a
+//!   lock-free ring plus an always-on sinc resampler whose ratio is steered by how full the ring is.
+//!   That absorbs the drift between the two devices' clocks and any difference in their nominal rates.
+//!   The callback runs on the output device's thread. The bridge is internal to this crate and done
+//!   (step 2); its tests run 30 simulated minutes of drifting clocks on any OS. The WASAPI streams
+//!   come next.
 //! - **Linux (POC 1, after Windows):** one duplex PipeWire node built on `pw_filter`, with input and
 //!   output ports processed in the same callback on the graph's clock, so there is no drift to correct.
 //!   Fallback: the JACK API served by pipewire-jack.
 //!
 //! See `docs/SPEC.md`, "Audio I/O".
 
+// The two-clock bridge is pure Rust so its tests run on any OS. Only the WASAPI backend (POC 1, step 3)
+// uses it; until then, and on other OSes, it is only exercised by tests.
+#[allow(dead_code)]
+mod bridge;
 mod null;
 mod process;
 mod stream;
@@ -39,6 +46,12 @@ pub use stream::{Health, Latency, RunningStream, StreamState};
 pub use types::{DeviceChoice, DeviceId, DeviceInfo, Direction, StreamConfig, StreamInfo};
 
 use std::fmt;
+
+// Unit tests run under a global allocator that can forbid allocation, to prove the audio-thread paths
+// never allocate.
+#[cfg(test)]
+#[global_allocator]
+static ALLOCATOR: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
 
 /// The closure the app passes to [`AudioBackend::start`]: given what the backend agreed, it builds the
 /// [`Process`] that will run on the audio thread. Called once, before audio starts, so it may allocate.

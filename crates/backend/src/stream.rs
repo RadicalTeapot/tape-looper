@@ -135,6 +135,26 @@ impl Monitor {
         self.xruns.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Counts one time the output side found too little input in the ring.
+    pub(crate) fn record_ring_underrun(&self) {
+        self.ring_underruns.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts one time the input side found the ring full.
+    pub(crate) fn record_ring_overflow(&self) {
+        self.ring_overflows.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Publishes the ring's fill and the current drift estimate.
+    pub(crate) fn set_ring_status(&self, fill_frames: usize, drift_ppm: f64) {
+        self.ring_fill_frames.store(
+            u32::try_from(fill_frames).unwrap_or(u32::MAX),
+            Ordering::Relaxed,
+        );
+        self.drift_ppm_bits
+            .store(drift_ppm.to_bits(), Ordering::Relaxed);
+    }
+
     /// Publishes a new latency measurement.
     pub(crate) fn set_latency(&self, latency: Latency) {
         self.input_latency_frames
@@ -143,14 +163,14 @@ impl Monitor {
             .store(latency.output_frames, Ordering::Relaxed);
     }
 
-    fn latency(&self) -> Latency {
+    pub(crate) fn latency(&self) -> Latency {
         Latency {
             input_frames: self.input_latency_frames.load(Ordering::Relaxed),
             output_frames: self.output_latency_frames.load(Ordering::Relaxed),
         }
     }
 
-    fn health(&self) -> Health {
+    pub(crate) fn health(&self) -> Health {
         let state = match self.state.load(Ordering::Relaxed) {
             1 => StreamState::DeviceLost(Direction::Input),
             2 => StreamState::DeviceLost(Direction::Output),

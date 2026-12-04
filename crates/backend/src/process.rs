@@ -19,8 +19,9 @@ pub trait Process: Send + 'static {
     /// Processes one block.
     ///
     /// - `inputs.len()` and `outputs.len()` are the channel counts asked for in
-    ///   [`StreamConfig`](crate::StreamConfig), whatever the devices have. Missing device input channels
-    ///   arrive as silence; output channels beyond what the device has are dropped.
+    ///   [`StreamConfig`](crate::StreamConfig), whatever the devices have. A mono input device feeds
+    ///   every input channel; otherwise input channels the device lacks arrive as silence. Output
+    ///   channels beyond what the device has are dropped.
     /// - Every slice has the same length: at least 1 frame and at most
     ///   [`StreamInfo::max_block_frames`](crate::StreamInfo::max_block_frames). Block lengths may vary
     ///   from one call to the next.
@@ -54,6 +55,34 @@ impl Planar {
             channels,
             capacity,
         }
+    }
+
+    /// Number of channels.
+    pub(crate) fn channels(&self) -> usize {
+        self.channels
+    }
+
+    /// Frames each channel can hold.
+    pub(crate) fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Silences the first `frames` frames of every channel.
+    pub(crate) fn silence(&mut self, frames: usize) {
+        for run in self.data.chunks_exact_mut(self.capacity) {
+            run[..frames].fill(0.0);
+        }
+    }
+
+    /// All samples, channel after channel, each channel `capacity` frames long.
+    pub(crate) fn samples_mut(&mut self) -> &mut [f32] {
+        &mut self.data
+    }
+
+    /// One channel's whole run of `capacity` frames.
+    #[cfg(test)]
+    pub(crate) fn channel(&self, channel: usize) -> &[f32] {
+        &self.data[channel * self.capacity..(channel + 1) * self.capacity]
     }
 }
 
