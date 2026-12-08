@@ -112,6 +112,7 @@ impl AudioBackend for NullBackend {
             output_channels: config.output_channels,
             input_device: "Null input (silence)".to_owned(),
             output_device: "Null output (discarded)".to_owned(),
+            input_is_loopback: false,
         };
         let period = Duration::from_secs_f64(f64::from(period_frames) / f64::from(sample_rate));
         let monitor = Arc::new(Monitor::new(period));

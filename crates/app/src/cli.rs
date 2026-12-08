@@ -18,7 +18,9 @@ Commands:
       --minutes N   How long to count, after a 10-second warm-up (default 30).
       --seconds N   The same in seconds.
   loopback-test     With a cable from the output to the input, measure the round trip and check
-                    that an overdubbed click lands within 1 ms of the original.
+                    that an overdubbed click lands within 1 ms of the original. On Windows,
+                    `--input loopback:<output ID>` needs no cable (see `devices`); it checks the
+                    overdub against the measured round trip and never saves the trim.
       --save        Write the suggested latency trim to the config file.
       --loop-seconds N  Loop length for the test (default 2; the round trip must be under half).
 

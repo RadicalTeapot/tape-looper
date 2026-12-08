@@ -7,6 +7,12 @@
 //! Shared mode runs every stream at its device's mix format: the output at the requested sample rate (or
 //! the device's own), the input at the input device's own rate and channel count. The bridge converts
 //! between the two rates.
+//!
+//! Every output device is also listed as an input, `<name> (loopback)`: WASAPI loopback capture of
+//! what that output plays. With the same device as the output it needs no cable, real or virtual, and
+//! runs on the output's own clock. It hears the output as Windows mixes it, not through the device's
+//! converters, so it checks overdub placement through real WASAPI streams but cannot calibrate the
+//! latency trim; [`StreamInfo::input_is_loopback`] says when it is in use.
 
 use std::str::FromStr;
 use std::sync::Arc;
@@ -28,12 +34,17 @@ use crate::{
 const STANDARD_RATES: [u32; 6] = [44_100, 48_000, 88_200, 96_000, 176_400, 192_000];
 /// How long to wait for WASAPI to set up a stream.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Starts the ID of a loopback input: the output device's own ID follows.
+const LOOPBACK_PREFIX: &str = "loopback:";
 
 /// WASAPI shared mode on Windows, through `cpal`.
 ///
 /// Devices are listed and remembered by their WASAPI endpoint ID. Input and output may be the same
 /// interface or two different ones; either way they run as two streams joined by a drift-correcting
 /// bridge, so the [`Health`](crate::Health) drift and ring figures apply to both cases.
+///
+/// Each output device is listed a second time as an input named `<name> (loopback)`, which captures
+/// what that output plays (WASAPI loopback capture). Never a default.
 pub struct WasapiBackend {
     host: cpal::Host,
 }
@@ -66,6 +77,20 @@ impl WasapiBackend {
                 .ok_or_else(|| BackendError::DeviceNotFound(id.clone())),
         }
     }
+
+    /// The input device to open, and whether it is an output captured in loopback.
+    fn find_input(&self, choice: &DeviceChoice) -> Result<(cpal::Device, bool), BackendError> {
+        if let DeviceChoice::Id(id) = choice
+            && let Some(output_id) = id.as_str().strip_prefix(LOOPBACK_PREFIX)
+        {
+            let output = DeviceChoice::Id(DeviceId::new(output_id));
+            let device = self
+                .find(&output, Direction::Output)
+                .map_err(|_| BackendError::DeviceNotFound(id.clone()))?;
+            return Ok((device, true));
+        }
+        Ok((self.find(choice, Direction::Input)?, false))
+    }
 }
 
 impl AudioBackend for WasapiBackend {
@@ -88,6 +113,16 @@ impl AudioBackend for WasapiBackend {
                 if let Some(info) = describe(&device, direction, default.as_ref()) {
                     list.push(info);
                 }
+            }
+        }
+        for device in self.host.output_devices().map_err(device_error)? {
+            if let Some(output) = describe(&device, Direction::Output, None) {
+                list.push(DeviceInfo {
+                    id: DeviceId::new(format!("{LOOPBACK_PREFIX}{}", output.id.as_str())),
+                    name: format!("{} (loopback)", output.name),
+                    direction: Direction::Input,
+                    ..output
+                });
             }
         }
         Ok(list)
@@ -116,7 +151,7 @@ impl AudioBackend for WasapiBackend {
         let output_name = output_device.to_string();
 
         let input_device = if config.input_channels > 0 {
-            Some(self.find(&config.input, Direction::Input)?)
+            Some(self.find_input(&config.input)?)
         } else {
             None
         };
@@ -160,7 +195,7 @@ impl AudioBackend for WasapiBackend {
             .max(1) as usize;
 
         let input = match input_device {
-            Some(device) => Some(open_input(&device, buffer_size, &monitor)?),
+            Some((device, loopback)) => Some(open_input(&device, loopback, buffer_size, &monitor)?),
             None => None,
         };
 
@@ -171,6 +206,7 @@ impl AudioBackend for WasapiBackend {
             output_channels: config.output_channels,
             input_device: input.as_ref().map_or_else(String::new, |i| i.name.clone()),
             output_device: output_name,
+            input_is_loopback: input.as_ref().is_some_and(|i| i.loopback),
         };
         monitor.set_budget(Duration::from_secs_f64(
             output_period as f64 / f64::from(output_rate),
@@ -239,15 +275,24 @@ struct OpenInput {
     rate: u32,
     device_channels: usize,
     period: usize,
+    loopback: bool,
 }
 
-/// Builds the input stream at the device's own format, converting its samples to `f32`.
+/// Builds the input stream at the device's own format, converting its samples to `f32`. With
+/// `loopback`, `device` is an output device, captured at its mix format (cpal opens an input stream on
+/// an output device in loopback mode), with the default period.
 fn open_input(
     device: &cpal::Device,
+    loopback: bool,
     buffer_size: BufferSize,
     monitor: &Arc<Monitor>,
 ) -> Result<OpenInput, BackendError> {
-    let format = device.default_input_config().map_err(device_error)?;
+    let (format, buffer_size) = if loopback {
+        (device.default_output_config(), BufferSize::Default)
+    } else {
+        (device.default_input_config(), buffer_size)
+    };
+    let format = format.map_err(device_error)?;
     let config = cpal::StreamConfig {
         channels: format.channels(),
         sample_rate: format.sample_rate(),
@@ -271,13 +316,19 @@ fn open_input(
         .buffer_size()
         .unwrap_or(config.sample_rate / 100)
         .max(1) as usize;
+    let name = if loopback {
+        format!("{device} (loopback)")
+    } else {
+        device.to_string()
+    };
     Ok(OpenInput {
         stream,
         handoff,
-        name: device.to_string(),
+        name,
         rate: config.sample_rate,
         device_channels: usize::from(config.channels),
         period,
+        loopback,
     })
 }
 
@@ -417,7 +468,7 @@ fn device_error(error: cpal::Error) -> BackendError {
 mod tests {
     use super::*;
     use crate::{Process, StreamState};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
     use std::thread;
 
     #[test]
@@ -442,6 +493,137 @@ mod tests {
                 .count();
             assert_eq!(defaults, 1, "one default {direction:?} device");
         }
+        let outputs = devices
+            .iter()
+            .filter(|d| d.direction == Direction::Output)
+            .count();
+        let loopbacks: Vec<_> = devices
+            .iter()
+            .filter(|d| d.id.as_str().starts_with(LOOPBACK_PREFIX))
+            .collect();
+        assert_eq!(loopbacks.len(), outputs, "one loopback input per output");
+        assert!(
+            loopbacks
+                .iter()
+                .all(|d| d.direction == Direction::Input && !d.is_default)
+        );
+    }
+
+    /// Plays a one-sample click at -54 dBFS (inaudible) into the test output every quarter second
+    /// and captures that same output in loopback as the input: no cable, no microphone. Each click must
+    /// come back, a steady time after it was played (within 1 ms from click to click once the bridge
+    /// has primed), with no dropouts and no bridge faults. Other sound playing on that output at the
+    /// same time can be mistaken for a click.
+    #[test]
+    #[ignore = "uses the machine's audio output"]
+    fn loopback_capture_hears_the_output_after_a_steady_delay() {
+        let backend = WasapiBackend::new().unwrap();
+        let output_id = match test_output() {
+            DeviceChoice::Id(id) => id,
+            DeviceChoice::Default => {
+                backend
+                    .devices()
+                    .unwrap()
+                    .into_iter()
+                    .find(|d| d.direction == Direction::Output && d.is_default)
+                    .expect("a default output")
+                    .id
+            }
+        };
+        let config = StreamConfig {
+            input: DeviceChoice::Id(DeviceId::new(format!(
+                "{LOOPBACK_PREFIX}{}",
+                output_id.as_str()
+            ))),
+            output: DeviceChoice::Id(output_id),
+            ..StreamConfig::default()
+        };
+
+        const LEVEL: f32 = 0.002;
+        let (returned, shortest, longest) = (
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicI64::new(i64::MAX)),
+            Arc::new(AtomicI64::new(i64::MIN)),
+        );
+        let stream = backend
+            .start(&config, {
+                let (returned, shortest, longest) = (
+                    Arc::clone(&returned),
+                    Arc::clone(&shortest),
+                    Arc::clone(&longest),
+                );
+                Box::new(move |info: &StreamInfo| -> Box<dyn Process> {
+                    let every = u64::from(info.sample_rate / 4);
+                    let settled = u64::from(info.sample_rate) * 2;
+                    let (mut frame, mut clicked) = (0u64, None::<u64>);
+                    let mut loudest = (0u64, 0.0f32);
+                    Box::new(move |ins: &[&[f32]], outs: &mut [&mut [f32]]| {
+                        for n in 0..outs[0].len() {
+                            let level = ins[0][n].abs();
+                            if level > loudest.1 {
+                                loudest = (frame, level);
+                            }
+                            if frame % every == 0 {
+                                if let Some(at) = clicked
+                                    && loudest.1 > LEVEL / 8.0
+                                {
+                                    returned.fetch_add(1, Ordering::Relaxed);
+                                    if at >= settled {
+                                        let trip = loudest.0 as i64 - at as i64;
+                                        shortest.fetch_min(trip, Ordering::Relaxed);
+                                        longest.fetch_max(trip, Ordering::Relaxed);
+                                    }
+                                }
+                                for out in outs.iter_mut() {
+                                    out[n] = LEVEL;
+                                }
+                                clicked = Some(frame);
+                                loudest = (0, 0.0);
+                            }
+                            frame += 1;
+                        }
+                    })
+                })
+            })
+            .unwrap();
+        thread::sleep(Duration::from_secs(8));
+        let info = stream.info().clone();
+        let health = stream.health();
+        let latency = stream.latency();
+        drop(stream);
+
+        let (shortest, longest) = (
+            shortest.load(Ordering::Relaxed),
+            longest.load(Ordering::Relaxed),
+        );
+        let rate = f64::from(info.sample_rate);
+        let ms = |frames: i64| frames as f64 / rate * 1e3;
+        println!(
+            "{info:?}
+{health:?}
+{latency:?}"
+        );
+        println!(
+            "{} clicks came back; after 2 s, {:.2} to {:.2} ms after they were played",
+            returned.load(Ordering::Relaxed),
+            ms(shortest),
+            ms(longest)
+        );
+        assert!(info.input_is_loopback);
+        assert!(
+            returned.load(Ordering::Relaxed) >= 25,
+            "the clicks did not come back"
+        );
+        assert!(shortest > 0 && ms(longest) < 500.0);
+        assert!(
+            ms(longest - shortest) <= 1.0,
+            "the delay moved by {:.2} ms",
+            ms(longest - shortest)
+        );
+        assert_eq!(
+            (health.xruns, health.ring_underruns, health.ring_overflows),
+            (0, 0, 0)
+        );
     }
 
     /// Plays silence on the test output (see [`test_output`]) for two seconds, with no input, so the

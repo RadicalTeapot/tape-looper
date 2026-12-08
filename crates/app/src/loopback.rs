@@ -19,13 +19,19 @@
 //! exact to the frame. A virtual cable (such as VB-Audio's) works as well as a real one, and `--sim`
 //! runs it on the backend's simulated devices and cable, with no hardware at all.
 //!
+//! On Windows the input can also be a loopback capture of the output (`--input loopback:<output ID>`,
+//! listed by `tape-looper devices`): no cable at all, through real WASAPI streams. The click then
+//! plays at -54 dBFS, which is inaudible on the speakers and comes back exactly, since loopback is
+//! digital. The landing error is still a real check, but the round trip runs through the Windows
+//! mixer instead of the device's converters, so the suggested trim is not saved.
+//!
 //! The suggested trim makes the offset equal the measured round trip; `--save` writes it to the config
 //! file. Run the test again to see it pass.
 
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -39,6 +45,11 @@ use crate::readout;
 
 /// The click's level, as played into the output.
 const CLICK: f32 = 0.5;
+/// The click's level when the input is a loopback capture of the output (-54 dBFS): inaudible. Loopback
+/// is otherwise digital silence, so it is detected down to an eighth of this (-72 dBFS): the bridge's
+/// resampler and any Windows audio effects on the output smear a one-sample click, and it came back
+/// at about a third of its level on a laptop's speakers.
+const QUIET_CLICK: f32 = 0.002;
 /// Frames the capture ring holds: over a second even at 192 kHz.
 const CAPTURE_FRAMES: usize = 1 << 18;
 /// The landing error the exit criterion allows, in milliseconds.
@@ -83,6 +94,9 @@ pub struct LoopbackReport {
     pub landing_error_frames: i64,
     /// The level the click came back at, as a linear peak.
     pub returned_peak: f32,
+    /// Whether the input was a loopback capture of the output: then the round trip and suggested trim
+    /// do not apply to recording.
+    pub loopback_input: bool,
 }
 
 impl LoopbackReport {
@@ -97,9 +111,24 @@ impl LoopbackReport {
         (missing as f64 * 1e3 / f64::from(self.sample_rate)) as f32
     }
 
-    /// Whether the overdub landed within 1 ms of the original.
+    /// How far the overdub landed from where the measured round trip puts it, in milliseconds: the
+    /// landing error minus what the offset lacks of the measured round trip. Near zero when the engine
+    /// placed the overdub exactly one offset behind and the delay held still between the takes.
+    pub fn residual_ms(&self) -> f64 {
+        let predicted = self.round_trip_frames - i64::from(self.offset_frames);
+        (self.landing_error_frames - predicted) as f64 * 1e3 / f64::from(self.sample_rate)
+    }
+
+    /// Whether the overdub landed within 1 ms of the original. Through loopback capture, where no trim
+    /// can line it up for recording, whether it landed within 1 ms of where the measured round trip
+    /// puts it ([`residual_ms`](Self::residual_ms)).
     pub fn passed(&self) -> bool {
-        self.landing_error_ms().abs() <= ALLOWED_ERROR_MS
+        let error = if self.loopback_input {
+            self.residual_ms()
+        } else {
+            self.landing_error_ms()
+        };
+        error.abs() <= ALLOWED_ERROR_MS
     }
 }
 
@@ -126,11 +155,26 @@ impl fmt::Display for LoopbackReport {
             e => format!("{} early ({} frames)", ms(-e), -e),
         };
         writeln!(f, "The overdubbed click landed {direction}.")?;
-        writeln!(
-            f,
-            "Suggested trim: {:+.1} ms (`--save` writes it to the config file).",
-            self.suggested_trim_ms()
-        )?;
+        if self.loopback_input {
+            writeln!(
+                f,
+                "The input is a loopback capture of the output, so this checks that the overdub \
+                 landed where the measured round trip puts it: {:.2} ms off.",
+                self.residual_ms()
+            )?;
+            writeln!(
+                f,
+                "A trim of {:+.1} ms would line it up on this path, but the path runs through the \
+                 Windows mixer, not the device's converters, so it is not saved.",
+                self.suggested_trim_ms()
+            )?;
+        } else {
+            writeln!(
+                f,
+                "Suggested trim: {:+.1} ms (`--save` writes it to the config file).",
+                self.suggested_trim_ms()
+            )?;
+        }
         if self.passed() {
             write!(f, "PASS (within {ALLOWED_ERROR_MS} ms)")
         } else {
@@ -168,6 +212,12 @@ pub fn run(
     let (tap, capture, click) = tap();
     let audio = Audio::start(backend, config, Some(Box::new(tap)))?;
     let rate = audio.info().sample_rate;
+    let loopback_input = audio.info().input_is_loopback;
+    let (level, threshold) = if loopback_input {
+        (QUIET_CLICK, QUIET_CLICK / 8.0)
+    } else {
+        (CLICK, options.threshold)
+    };
     progress(&format!(
         "Input: {}. Output: {}. {} Hz.",
         audio.info().input_device,
@@ -203,7 +253,7 @@ pub fn run(
     progress("Recording a click through the cable...");
     test.send(Command::Record)?;
     test.wait(loop_duration / 10);
-    click.store(true, Ordering::Relaxed);
+    click.store(level.to_bits(), Ordering::Relaxed);
     test.wait(loop_duration * 9 / 10);
     let take_end = test.capture.frames();
     test.send(Command::Play)?;
@@ -212,14 +262,19 @@ pub fn run(
     })?;
     let length = status.length_frames;
 
-    let (played, _) = find_click(&test.capture.output, 0..take_end, options.threshold)
+    let (played, _) = find_click(&test.capture.output, 0..take_end, threshold)
         .ok_or_else(|| LoopbackError("the click was never played (a bug)".to_owned()))?;
-    let (arrived, returned_peak) =
-        find_click(&test.capture.input, played..take_end, options.threshold).ok_or_else(|| {
+    let (arrived, returned_peak) = find_click(&test.capture.input, played..take_end, threshold)
+        .ok_or_else(|| {
+            let loudest = find_click(&test.capture.input, played..take_end, 0.0)
+                .map_or(0.0, |(_, level)| level);
             LoopbackError(format!(
-                "No click came back within {:.1} s. Connect a cable (or a virtual cable) from the \
-                 output to the input and check the input level, or use a longer --loop-seconds.",
-                (take_end - played) as f64 / f64::from(rate)
+                "No click came back within {:.1} s (the loudest input was {}; the click needs {}). \
+                 Connect a cable (or a virtual cable) from the output to the input and check the \
+                 input level, or use a longer --loop-seconds.",
+                (take_end - played) as f64 / f64::from(rate),
+                readout::dbfs(loudest),
+                readout::dbfs(threshold)
             ))
         })?;
     let round_trip = arrived - played;
@@ -242,12 +297,8 @@ pub fn run(
     test.wait_for("the loop's first pass", |_, capture| {
         capture.frames() >= take_end + length
     })?;
-    let (first_pass, _) = find_click(
-        &test.capture.output,
-        take_end..take_end + length,
-        options.threshold,
-    )
-    .ok_or_else(|| LoopbackError("the loop did not play the recorded click".to_owned()))?;
+    let (first_pass, _) = find_click(&test.capture.output, take_end..take_end + length, threshold)
+        .ok_or_else(|| LoopbackError("the loop did not play the recorded click".to_owned()))?;
     let margin = rate as usize / 20;
     // `pass` is where the click plays on the pass the punch-in falls in.
     let mut pass = first_pass;
@@ -271,7 +322,7 @@ pub fn run(
     test.wait_for("the pass after the overdub", |_, capture| {
         capture.frames() >= window.end
     })?;
-    let (landed, _) = find_click(&test.capture.output, window, options.threshold)
+    let (landed, _) = find_click(&test.capture.output, window, threshold)
         .ok_or_else(|| LoopbackError("the overdub lost the click".to_owned()))?;
 
     test.capture.drain();
@@ -289,6 +340,7 @@ pub fn run(
         round_trip_frames: round_trip as i64,
         landing_error_frames: landed as i64 - expected as i64,
         returned_peak,
+        loopback_input,
     })
 }
 
@@ -371,10 +423,11 @@ impl Test {
 }
 
 /// Builds the audio-thread stage that plays the click and captures the engine's first input and first
-/// output channel, the reader for that capture, and the switch that plays one click.
-fn tap() -> (Tap, Capture, Arc<AtomicBool>) {
+/// output channel, the reader for that capture, and the switch that plays one click: store the click's
+/// level in it, as `f32` bits.
+fn tap() -> (Tap, Capture, Arc<AtomicU32>) {
     let (producer, consumer) = RingBuffer::new(CAPTURE_FRAMES);
-    let click = Arc::new(AtomicBool::new(false));
+    let click = Arc::new(AtomicU32::new(0));
     let dropped = Arc::new(AtomicU64::new(0));
     let tap = Tap {
         click: Arc::clone(&click),
@@ -393,17 +446,19 @@ fn tap() -> (Tap, Capture, Arc<AtomicBool>) {
 /// Runs on the audio thread after the engine: adds the click to every output when asked, then copies
 /// the first input and output channel into the capture ring. Never allocates or blocks.
 struct Tap {
-    click: Arc<AtomicBool>,
+    /// The level of a click to play, as `f32` bits; 0 for none.
+    click: Arc<AtomicU32>,
     frames: Producer<[f32; 2]>,
     dropped: Arc<AtomicU64>,
 }
 
 impl Process for Tap {
     fn process(&mut self, inputs: &[&[f32]], outputs: &mut [&mut [f32]]) {
-        if self.click.swap(false, Ordering::Relaxed) {
+        let level = f32::from_bits(self.click.swap(0, Ordering::Relaxed));
+        if level != 0.0 {
             for channel in outputs.iter_mut() {
                 if let Some(first) = channel.first_mut() {
-                    *first += CLICK;
+                    *first += level;
                 }
             }
         }
@@ -551,6 +606,64 @@ mod tests {
             ..Config::default()
         };
         let report = run(&backend, &trimmed, &settled(), |_| {}).unwrap();
+        assert!(report.passed(), "{report}");
+    }
+
+    #[test]
+    fn through_loopback_capture_the_check_is_against_the_measured_round_trip() {
+        let report = |loopback_input| {
+            LoopbackReport {
+                sample_rate: 48_000,
+                reported: Latency::default(),
+                trim_ms: 0.0,
+                offset_frames: 960,
+                round_trip_frames: 1200,
+                // 240 frames late, as the round trip predicts, plus 10.
+                landing_error_frames: 250,
+                returned_peak: 0.002,
+                loopback_input,
+            }
+            .to_string()
+        };
+        let cable = report(false);
+        assert!(cable.contains("Suggested trim"), "{cable}");
+        assert!(cable.contains("FAIL"), "5.2 ms late: {cable}");
+        let loopback = report(true);
+        assert!(!loopback.contains("Suggested trim"), "{loopback}");
+        assert!(loopback.contains("not saved"), "{loopback}");
+        assert!(loopback.contains("0.21 ms off"), "{loopback}");
+        assert!(loopback.contains("PASS"), "{loopback}");
+    }
+
+    /// The whole test on real WASAPI streams with no cable: the input is a loopback capture of the
+    /// default output, and the click plays at -54 dBFS, which is inaudible. Other sound playing on that
+    /// output at the same time can be mistaken for the click.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "uses the machine's default audio output"]
+    fn passes_on_wasapi_loopback_capture() {
+        let backend = backend::WasapiBackend::new().unwrap();
+        let devices = backend.devices().unwrap();
+        let output = devices
+            .iter()
+            .find(|d| d.direction == backend::Direction::Output && d.is_default)
+            .expect("a default output");
+        let loopback_name = format!("{} (loopback)", output.name);
+        let input = devices
+            .iter()
+            .find(|d| d.direction == backend::Direction::Input && d.name == loopback_name)
+            .expect("the default output's loopback input");
+        let config = Config {
+            input_device: Some(input.id.as_str().to_owned()),
+            output_device: Some(output.id.as_str().to_owned()),
+            ..Config::default()
+        };
+        let report = run(&backend, &config, &LoopbackOptions::default(), |line| {
+            println!("{line}");
+        })
+        .unwrap();
+        println!("{report}");
+        assert!(report.loopback_input);
         assert!(report.passed(), "{report}");
     }
 

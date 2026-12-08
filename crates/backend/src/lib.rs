@@ -29,7 +29,9 @@
 //!   ring is. That absorbs the drift between the two devices' clocks and any difference in their
 //!   nominal rates. The app's [`Process`] runs on the output device's thread. Dropouts are counted from
 //!   WASAPI's capture discontinuity flag (input) and from gaps in the playback timestamps (output).
-//!   Latency is measured from the callbacks' timestamps plus the time spent in the bridge.
+//!   Latency is measured from the callbacks' timestamps plus the time spent in the bridge. Every output
+//!   is also listed as an input, `<name> (loopback)`, which captures what that output plays: a cable-free
+//!   way to run the app's checks on real WASAPI streams ([`StreamInfo::input_is_loopback`]).
 //! - **Linux (POC 1, after Windows):** one duplex PipeWire node built on `pw_filter`, with input and
 //!   output ports processed in the same callback on the graph's clock, so there is no drift to correct.
 //!   Fallback: the JACK API served by pipewire-jack.

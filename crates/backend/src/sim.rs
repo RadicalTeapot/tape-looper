@@ -249,6 +249,7 @@ impl AudioBackend for SimBackend {
                 String::new()
             },
             output_device: OUTPUT_NAME.to_owned(),
+            input_is_loopback: false,
         };
         let monitor = Arc::new(Monitor::new(Duration::from_secs_f64(
             out_period as f64 / f64::from(output.sample_rate),

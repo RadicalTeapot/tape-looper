@@ -37,6 +37,13 @@ how far the input clock runs from the output's, and `--sim-cable-ms N` gives the
 timestamp shows (like a real interface's converters), so `loopback-test --sim --sim-cable-ms 3` shows
 an overdub landing 3 ms late and suggests the trim. No audio device is opened.
 
+On Windows, `tape-looper devices` also lists every output as an input named `<output> (loopback)`, which
+captures what that output plays. `loopback-test --input loopback:<output ID> --output <output ID>` then
+needs no cable and plays an inaudible click (-54 dBFS). It checks that the overdub lands where the
+measured round trip puts it, through real WASAPI streams. That round trip runs through the Windows mixer
+rather than the device's converters, so the trim it finds is never saved: calibrating the trim still
+needs a cable from an output to an input.
+
 Settings live in `%LOCALAPPDATA%\Tape Looper\config.json` (Windows) or `~/.config/tape-looper/config.json`
 (Linux): input and output device IDs, sample rate, period, and the latency trim in milliseconds.
 

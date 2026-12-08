@@ -210,7 +210,11 @@ fn run_loopback(options: &Options, save: bool, loop_seconds: Option<f32>) -> Res
     })
     .map_err(|e| e.to_string())?;
     println!("{report}");
-    if save {
+    if save && report.loopback_input {
+        println!(
+            "Nothing saved: a trim measured through loopback capture does not apply to recording."
+        );
+    } else if save {
         let path = path.ok_or("No config file location on this machine; nothing saved.")?;
         // Keep the file's own device choices, not this run's overrides.
         let mut saved = Config::load(&path).unwrap_or_default();

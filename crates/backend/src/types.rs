@@ -105,4 +105,9 @@ pub struct StreamInfo {
     pub input_device: String,
     /// Name of the output device that was opened.
     pub output_device: String,
+    /// Whether the input is a loopback capture of an output device (Windows): it hears what that
+    /// output plays as Windows mixes it, not sound from outside. A round trip measured through it runs
+    /// through the Windows mixer and back rather than through the device's converters, so a latency
+    /// trim measured that way does not apply to recording.
+    pub input_is_loopback: bool,
 }
