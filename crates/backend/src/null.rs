@@ -1,5 +1,6 @@
 //! A backend with no audio hardware: a timer thread that calls the process callback at real-time pace
-//! with silent input and throws the output away.
+//! with silent input and throws the output away, or loops it back into the input through a simulated
+//! cable.
 //!
 //! It runs on every OS. The app uses it to run without an audio device (on a build machine, or when no
 //! device is available), and its tests use it to drive the whole app without hardware.
@@ -23,7 +24,9 @@ const OUTPUT_ID: &str = "null-output";
 /// silent input and throws the output away.
 ///
 /// It runs on every OS. The app uses it to run without an audio device, and tests use it to drive the
-/// whole app without hardware.
+/// whole app without hardware. [`with_cable`](Self::with_cable) loops the output back into the input,
+/// like a patch cable from an interface's output to its input, so the app's latency measurement can be
+/// tested too.
 ///
 /// Defaults to 48 kHz with a 480-frame (10 ms) period, like a typical WASAPI shared-mode device.
 #[derive(Clone, Debug)]
@@ -31,6 +34,7 @@ pub struct NullBackend {
     sample_rate: u32,
     period_frames: u32,
     latency: Latency,
+    cable_frames: Option<u32>,
 }
 
 impl NullBackend {
@@ -40,12 +44,25 @@ impl NullBackend {
             sample_rate: 48_000,
             period_frames: 480,
             latency: Latency::default(),
+            cable_frames: None,
         }
     }
 
     /// Makes streams report this latency, to exercise latency compensation without hardware.
     pub fn with_latency(mut self, latency: Latency) -> Self {
         self.latency = latency;
+        self
+    }
+
+    /// Loops the output back into the input `frames` frames later, like a cable from output to input
+    /// with that round trip. Input channel *n* hears output channel *n* (the last output channel if there
+    /// are fewer outputs). A real round trip is never shorter than one period, so neither is this one:
+    /// shorter delays are raised to the period.
+    ///
+    /// The reported [`Latency`] is still whatever [`with_latency`](Self::with_latency) set, so tests can
+    /// make the report wrong on purpose.
+    pub fn with_cable(mut self, frames: u32) -> Self {
+        self.cable_frames = Some(frames);
         self
     }
 }
@@ -101,12 +118,15 @@ impl AudioBackend for NullBackend {
         monitor.set_latency(self.latency);
 
         let process = build(&info);
+        let cable = self
+            .cable_frames
+            .map(|frames| Cable::new(&info, frames.max(period_frames) as usize));
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
             let (info, monitor, stop) = (info.clone(), Arc::clone(&monitor), Arc::clone(&stop));
             thread::Builder::new()
                 .name("null-audio".to_owned())
-                .spawn(move || run(process, &info, period, &monitor, &stop))
+                .spawn(move || run(process, cable, &info, period, &monitor, &stop))
                 .map_err(|e| {
                     BackendError::Device(format!("could not start the audio thread: {e}"))
                 })?
@@ -132,21 +152,79 @@ fn check_device(choice: &DeviceChoice, known: &str) -> Result<(), BackendError> 
     }
 }
 
+/// A simulated cable from the outputs back to the inputs: a delay line per output channel, allocated
+/// before audio starts.
+struct Cable {
+    /// Output channel after output channel, each `len` frames, written circularly.
+    line: Vec<f32>,
+    len: usize,
+    delay: usize,
+    /// Frames played so far.
+    now: usize,
+}
+
+impl Cable {
+    /// A cable with a round trip of `delay` frames, at least one period.
+    fn new(info: &StreamInfo, delay: usize) -> Self {
+        let delay = delay.max(info.max_block_frames);
+        let len = delay + info.max_block_frames;
+        Self {
+            line: vec![0.0; info.output_channels * len],
+            len,
+            delay,
+            now: 0,
+        }
+    }
+
+    /// Fills the next block of input with what the outputs played `delay` frames ago.
+    fn fill_input(&self, input: &mut Planar, frames: usize) {
+        // Every stream has at least one output channel.
+        let last_output = self.line.len() / self.len - 1;
+        let capacity = input.capacity();
+        for (channel, run) in input.samples_mut().chunks_exact_mut(capacity).enumerate() {
+            let source = channel.min(last_output) * self.len;
+            for (i, sample) in run[..frames].iter_mut().enumerate() {
+                // Before `delay` frames have played this reads the line's initial silence.
+                let at = (self.now + i + self.len - self.delay) % self.len;
+                *sample = self.line[source + at];
+            }
+        }
+    }
+
+    /// Stores the block the outputs just played.
+    fn take_output(&mut self, output: &Planar, frames: usize) {
+        for (channel, run) in self.line.chunks_exact_mut(self.len).enumerate() {
+            for (i, &sample) in output.channel(channel)[..frames].iter().enumerate() {
+                run[(self.now + i) % self.len] = sample;
+            }
+        }
+        self.now += frames;
+    }
+}
+
 /// The null audio thread: one process call per period, paced against a clock. Counts an xrun when the
 /// thread falls more than a period behind.
 fn run(
     mut process: Box<dyn Process>,
+    mut cable: Option<Cable>,
     info: &StreamInfo,
     period: Duration,
     monitor: &Monitor,
     stop: &AtomicBool,
 ) {
-    let input = Planar::new(info.input_channels, info.max_block_frames);
+    let mut input = Planar::new(info.input_channels, info.max_block_frames);
     let mut output = Planar::new(info.output_channels, info.max_block_frames);
+    let frames = info.max_block_frames;
     let mut deadline = Instant::now();
     while !stop.load(Ordering::Acquire) {
         let started = Instant::now();
-        call_process(process.as_mut(), &input, &mut output, info.max_block_frames);
+        if let Some(cable) = &cable {
+            cable.fill_input(&mut input, frames);
+        }
+        call_process(process.as_mut(), &input, &mut output, frames);
+        if let Some(cable) = &mut cable {
+            cable.take_output(&output, frames);
+        }
         monitor.record_callback(started.elapsed());
 
         deadline += period;
@@ -302,6 +380,50 @@ mod tests {
         assert_eq!(health.budget_us, 10_000); // 480 frames at 48 kHz
         assert!(health.worst_callback_us < health.budget_us);
         assert_eq!(stream.latency(), latency);
+    }
+
+    #[test]
+    fn the_cable_brings_each_output_back_on_its_input_after_the_delay() {
+        // Output: a running frame count on channel 0, its negative on channel 1. Recorded: the first
+        // sample of each input channel in every block.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let config = StreamConfig {
+            input_channels: 3,
+            output_channels: 2,
+            period_frames: Some(64),
+            ..StreamConfig::default()
+        };
+        let stream = NullBackend::new()
+            .with_cable(100)
+            .start(&config, {
+                let seen = Arc::clone(&seen);
+                Box::new(move |_: &StreamInfo| {
+                    let mut frame = 0.0f32;
+                    boxed(move |ins: &[&[f32]], outs: &mut [&mut [f32]]| {
+                        seen.lock().unwrap().push([ins[0][0], ins[1][0], ins[2][0]]);
+                        for n in 0..outs[0].len() {
+                            frame += 1.0;
+                            outs[0][n] = frame;
+                            outs[1][n] = -frame;
+                        }
+                    })
+                })
+            })
+            .unwrap();
+        wait_for(|| seen.lock().unwrap().len() >= 6);
+        drop(stream);
+
+        let seen = seen.lock().unwrap();
+        // Block b starts at frame 64 b; its input is the output from 100 frames earlier, which was
+        // sample number 64 b - 100 + 1 (silence before the cable has carried anything).
+        for (block, inputs) in seen.iter().enumerate().take(6) {
+            let expected = (64 * block) as f32 - 99.0;
+            let expected = if expected >= 1.0 { expected } else { 0.0 };
+            assert_eq!(inputs[0], expected, "block {block}");
+            assert_eq!(inputs[1], -expected, "block {block}");
+            // A third input hears the last output.
+            assert_eq!(inputs[2], -expected, "block {block}");
+        }
     }
 
     #[test]
