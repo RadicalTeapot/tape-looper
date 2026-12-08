@@ -271,7 +271,7 @@ impl Script {
 mod tests {
     use super::*;
     use crate::config::Config;
-    use backend::NullBackend;
+    use backend::{Direction, NullBackend, SimBackend, SimDevice, Stall};
     use std::collections::HashSet;
     use std::mem::discriminant;
 
@@ -400,5 +400,57 @@ mod tests {
         assert!(report.passed(), "{report}");
         assert!(report.commands >= 10, "{report}");
         assert!(lines.len() >= 2, "{lines:?}");
+    }
+
+    /// A two-second soak after a short warm-up, on simulated devices with drifting clocks.
+    fn sim_soak(backend: &SimBackend) -> SoakReport {
+        let mut audio = Audio::start(backend, &Config::default(), None).unwrap();
+        let options = SoakOptions {
+            duration: Duration::from_secs(2),
+            warm_up: Duration::from_millis(300),
+            step: (Duration::from_millis(30), Duration::from_millis(150)),
+            progress_every: Duration::from_secs(10),
+            ..SoakOptions::default()
+        };
+        run(&mut audio, &options, |_| {})
+    }
+
+    fn drifting() -> SimBackend {
+        SimBackend::new()
+            .with_input(SimDevice {
+                sample_rate: 44_100,
+                period_frames: 441,
+            })
+            .with_drift_ppm(80.0)
+    }
+
+    #[test]
+    fn a_soak_on_drifting_simulated_devices_passes() {
+        let report = sim_soak(&drifting());
+        assert!(report.passed(), "{report}");
+    }
+
+    #[test]
+    fn a_soak_fails_on_an_output_dropout() {
+        let backend = drifting().with_stall(Stall {
+            direction: Direction::Output,
+            at: Duration::from_secs(1),
+            length: Duration::from_millis(60),
+        });
+        let report = sim_soak(&backend);
+        assert_eq!(report.failures(), ["1 xruns after the warm-up"], "{report}");
+    }
+
+    #[test]
+    fn a_soak_fails_when_the_input_stalls_and_the_bridge_runs_dry() {
+        let backend = drifting().with_stall(Stall {
+            direction: Direction::Input,
+            at: Duration::from_secs(1),
+            length: Duration::from_millis(60),
+        });
+        let report = sim_soak(&backend);
+        let failures = report.failures();
+        assert_eq!(failures.len(), 1, "{report}");
+        assert!(failures[0].contains("ring underruns"), "{report}");
     }
 }

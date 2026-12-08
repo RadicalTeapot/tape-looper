@@ -4,6 +4,8 @@ use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::audio::BackendChoice;
+
 /// Usage text for `--help` and for mistakes on the command line.
 pub const USAGE: &str = "\
 Usage: tape-looper [COMMAND] [OPTIONS]
@@ -24,6 +26,12 @@ Options for every command:
   --input ID        Use this input device for this run (IDs from `tape-looper devices`).
   --output ID       Use this output device for this run.
   --null            Use no audio device: silent input, discarded output.
+  --sim             Use two simulated devices on separate clocks, with a cable from the
+                    output back to the input. No audio device is touched.
+      --sim-drift-ppm N  How much faster the simulated input clock runs (default 0; may be
+                         negative). Implies --sim.
+      --sim-cable-ms N   The simulated cable's own delay, which no timestamp shows, like a
+                         real interface's converters (default 0). Implies --sim.
   --config PATH     Read (and with --save, write) this config file instead of the usual one.
   -h, --help        Show this help.";
 
@@ -66,8 +74,8 @@ pub struct Options {
     pub input: Option<String>,
     /// Output device ID instead of the config file's.
     pub output: Option<String>,
-    /// Run on the null backend.
-    pub null: bool,
+    /// Which audio backend to run on.
+    pub backend: BackendChoice,
     /// Config file instead of the usual one.
     pub config: Option<PathBuf>,
 }
@@ -120,7 +128,21 @@ where
             ("--input", _) => options.input = Some(value("--input")?),
             ("--output", _) => options.output = Some(value("--output")?),
             ("--config", _) => options.config = Some(PathBuf::from(value("--config")?)),
-            ("--null", _) => options.null = true,
+            ("--null", _) => set_backend(&mut options.backend, BackendChoice::Null)?,
+            ("--sim", _) => {
+                options.backend.sim()?;
+            }
+            ("--sim-drift-ppm", _) => {
+                let ppm = finite(&value("--sim-drift-ppm")?)?;
+                *options.backend.sim()?.0 = ppm;
+            }
+            ("--sim-cable-ms", _) => {
+                let ms = finite(&value("--sim-cable-ms")?)?;
+                if ms < 0.0 {
+                    return Err(CliError(format!("`{ms}` is not a delay")));
+                }
+                *options.backend.sim()?.1 = ms;
+            }
             ("--minutes", Mode::Soak { duration }) => {
                 *duration = Duration::from_secs_f64(60.0 * number(&value("--minutes")?)?);
             }
@@ -135,6 +157,43 @@ where
         }
     }
     Ok(Cli { command, options })
+}
+
+/// Chooses a backend, unless another one was already chosen.
+fn set_backend(current: &mut BackendChoice, wanted: BackendChoice) -> Result<(), CliError> {
+    if *current != BackendChoice::System && *current != wanted {
+        return Err(CliError("use either --null or --sim, not both".to_owned()));
+    }
+    *current = wanted;
+    Ok(())
+}
+
+impl BackendChoice {
+    /// Switches to the simulated backend if no backend was chosen yet, and hands out its drift (ppm)
+    /// and cable delay (ms) to set.
+    fn sim(&mut self) -> Result<(&mut f64, &mut f64), CliError> {
+        if *self == BackendChoice::System {
+            *self = BackendChoice::Sim {
+                drift_ppm: 0.0,
+                cable_ms: 0.0,
+            };
+        }
+        match self {
+            BackendChoice::Sim {
+                drift_ppm,
+                cable_ms,
+            } => Ok((drift_ppm, cable_ms)),
+            _ => Err(CliError("use either --null or --sim, not both".to_owned())),
+        }
+    }
+}
+
+/// A finite number, of any sign.
+fn finite(text: &str) -> Result<f64, CliError> {
+    text.parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite())
+        .ok_or_else(|| CliError(format!("`{text}` is not a number")))
 }
 
 /// A positive, finite number.
@@ -162,7 +221,27 @@ mod tests {
                 options: Options::default()
             }
         );
-        assert!(parsed(&["--null"]).options.null);
+        assert_eq!(parsed(&["--null"]).options.backend, BackendChoice::Null);
+    }
+
+    #[test]
+    fn sim_options_choose_the_simulated_backend() {
+        let sim = |drift_ppm, cable_ms| BackendChoice::Sim {
+            drift_ppm,
+            cable_ms,
+        };
+        assert_eq!(parsed(&["soak", "--sim"]).options.backend, sim(0.0, 0.0));
+        assert_eq!(
+            parsed(&["--sim-drift-ppm", "-80", "--sim-cable-ms", "4.5"])
+                .options
+                .backend,
+            sim(-80.0, 4.5)
+        );
+        assert_eq!(
+            parsed(&["--sim-cable-ms", "3", "--sim"]).options.backend,
+            sim(0.0, 3.0)
+        );
+        assert_eq!(parsed(&[]).options.backend, BackendChoice::System);
     }
 
     #[test]
@@ -212,6 +291,10 @@ mod tests {
             &["soak", "--minutes", "-2"],
             &["soak", "--minutes", "lots"],
             &["--input"],
+            &["--null", "--sim"],
+            &["--sim-drift-ppm", "3", "--null"],
+            &["--sim-cable-ms", "-1"],
+            &["--sim-drift-ppm", "fast"],
         ] {
             assert!(parse(args.iter().copied()).is_err(), "{args:?}");
         }

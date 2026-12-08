@@ -28,6 +28,9 @@ struct Scenario {
     output_blocks: &'static [usize],
     /// Callbacks wake up late by a random 0 to this many milliseconds.
     jitter_ms: f64,
+    /// Output callbacks run this many milliseconds after the input ones' schedule would put them, to
+    /// vary where pulls fall between pushes.
+    output_phase_ms: f64,
 }
 
 impl Scenario {
@@ -41,6 +44,7 @@ impl Scenario {
             input_blocks: &[480],
             output_blocks: &[480],
             jitter_ms: 2.0,
+            output_phase_ms: 0.0,
         }
     }
 }
@@ -146,7 +150,9 @@ impl Sim {
     }
 
     fn pull_due(&mut self) -> f64 {
-        self.pulled as f64 / f64::from(self.scenario.output_rate) + self.jitter()
+        self.pulled as f64 / f64::from(self.scenario.output_rate)
+            + self.scenario.output_phase_ms * 1e-3
+            + self.jitter()
     }
 
     /// Runs until `until` seconds of simulated time. `signal(frame, channel)` is what the input device
@@ -443,6 +449,49 @@ fn reported_latency_matches_an_impulse_across_drifting_clocks() {
         output_blocks: &[480, 512, 448],
         ..Scenario::mono(150.0)
     });
+}
+
+/// The bridge starts at its target fill whatever the phase between the two callbacks, so the input
+/// latency holds still from the start and the drift estimate stays near zero on one clock. Priming on
+/// the raw fill left the controller up to half a block off target, and it took about ten seconds to
+/// pull that in, moving the latency by up to 3 ms and winding the drift estimate up to 250 ppm. With
+/// jitter, the latency still wanders by a few frames around a fixed level.
+#[test]
+fn the_latency_holds_still_from_the_start_at_any_phase() {
+    for (phase_ms, jitter_ms) in [
+        (0.0, 0.0),
+        (3.0, 0.0),
+        (6.0, 0.0),
+        (9.0, 0.0),
+        (1.5, 2.0),
+        (4.5, 2.0),
+        (7.5, 2.0),
+    ] {
+        let mut sim = Sim::new(Scenario {
+            jitter_ms,
+            output_phase_ms: phase_ms,
+            ..Scenario::mono(0.0)
+        });
+        let (mut lowest, mut highest) = (f64::INFINITY, f64::NEG_INFINITY);
+        let mut worst_drift = 0.0f64;
+        sim.run(10.0, &mut |_, _| 0.0, &mut |pulled| {
+            if pulled.time >= 1.0 {
+                let latency = pulled.bridge.latency_frames();
+                lowest = lowest.min(latency);
+                highest = highest.max(latency);
+                worst_drift = worst_drift.max(pulled.bridge.drift_ppm().abs());
+            }
+        });
+        assert!(
+            highest - lowest <= 24.0,
+            "phase {phase_ms} ms: latency moved from {lowest:.0} to {highest:.0} frames"
+        );
+        assert!(
+            worst_drift < 20.0,
+            "phase {phase_ms} ms: drift estimate reached {worst_drift:.0} ppm on one clock"
+        );
+        assert_eq!(sim.health().ring_underruns, 0, "phase {phase_ms} ms");
+    }
 }
 
 /// Feeds a constant on every device channel and returns what each bridge channel carries once settled.

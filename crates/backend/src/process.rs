@@ -58,19 +58,16 @@ impl Planar {
     }
 
     /// Number of channels.
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn channels(&self) -> usize {
         self.channels
     }
 
     /// Frames each channel can hold.
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn capacity(&self) -> usize {
         self.capacity
     }
 
     /// Silences the first `frames` frames of every channel.
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn silence(&mut self, frames: usize) {
         for run in self.data.chunks_exact_mut(self.capacity) {
             run[..frames].fill(0.0);
@@ -78,13 +75,11 @@ impl Planar {
     }
 
     /// All samples, channel after channel, each channel `capacity` frames long.
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn samples_mut(&mut self) -> &mut [f32] {
         &mut self.data
     }
 
     /// One channel's whole run of `capacity` frames.
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn channel(&self, channel: usize) -> &[f32] {
         &self.data[channel * self.capacity..(channel + 1) * self.capacity]
     }

@@ -9,18 +9,48 @@ use std::fmt;
 use assert_no_alloc::assert_no_alloc;
 use backend::{
     AudioBackend, BackendError, DeviceChoice, DeviceInfo, Direction, Health, Latency, NullBackend,
-    Process, RunningStream, StreamConfig, StreamInfo,
+    Process, RunningStream, SimBackend, StreamConfig, StreamInfo,
 };
 use engine::{Command, Engine, EngineConfig, Remote, TrackState, TrackStatus};
 
 use crate::config::Config;
 use crate::latency::LatencyOffset;
 
-/// The audio backend for this OS: WASAPI on Windows. Linux gets the [`NullBackend`] until the
-/// PipeWire backend lands. `null` asks for the [`NullBackend`] anywhere, to run without a device.
-pub fn open_backend(null: bool) -> Result<Box<dyn AudioBackend>, BackendError> {
-    if null {
-        return Ok(Box::new(NullBackend::new()));
+/// Which audio backend to run on.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum BackendChoice {
+    /// The audio system of this OS (see [`open_backend`]).
+    #[default]
+    System,
+    /// No audio device: silent input, discarded output.
+    Null,
+    /// Two simulated devices on separate clocks with a cable from the output back to the input
+    /// (`backend::SimBackend`), so `soak` and `loopback-test` run without hardware.
+    Sim {
+        /// How much faster the input clock runs than the output clock, in ppm.
+        drift_ppm: f64,
+        /// The cable's own delay in milliseconds, which no timestamp shows.
+        cable_ms: f64,
+    },
+}
+
+/// Opens the chosen backend. [`BackendChoice::System`] is WASAPI on Windows; Linux gets the
+/// [`NullBackend`] until the PipeWire backend lands.
+pub fn open_backend(choice: BackendChoice) -> Result<Box<dyn AudioBackend>, BackendError> {
+    match choice {
+        BackendChoice::System => {}
+        BackendChoice::Null => return Ok(Box::new(NullBackend::new())),
+        BackendChoice::Sim {
+            drift_ppm,
+            cable_ms,
+        } => {
+            let cable = std::time::Duration::from_secs_f64(cable_ms.max(0.0) * 1e-3);
+            return Ok(Box::new(
+                SimBackend::new()
+                    .with_drift_ppm(drift_ppm)
+                    .with_cable_delay(cable),
+            ));
+        }
     }
     #[cfg(windows)]
     {

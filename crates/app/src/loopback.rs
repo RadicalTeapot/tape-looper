@@ -16,7 +16,8 @@
 //!    original click played is the **landing error**: zero when the offset matches the true round trip.
 //!
 //! The click is found in the engine's own output stream, not through the cable, so the landing error is
-//! exact to the frame. A virtual cable (such as VB-Audio's) works as well as a real one.
+//! exact to the frame. A virtual cable (such as VB-Audio's) works as well as a real one, and `--sim`
+//! runs it on the backend's simulated devices and cable, with no hardware at all.
 //!
 //! The suggested trim makes the offset equal the measured round trip; `--save` writes it to the config
 //! file. Run the test again to see it pass.
@@ -449,7 +450,7 @@ impl Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use backend::NullBackend;
+    use backend::{NullBackend, SimBackend, SimDevice};
 
     #[test]
     fn the_click_is_the_loudest_sample_in_range_if_loud_enough() {
@@ -508,6 +509,49 @@ mod tests {
         let report = run(&backend, &trimmed, &quick(), |_| {}).unwrap();
         assert_eq!(report.landing_error_frames, 0, "{report}");
         assert!(report.passed());
+    }
+
+    /// Long enough for the bridge's latency measurement to settle.
+    fn settled() -> LoopbackOptions {
+        LoopbackOptions {
+            settle: Duration::from_millis(1500),
+            loop_seconds: 0.5,
+            ..LoopbackOptions::default()
+        }
+    }
+
+    #[test]
+    fn across_drifting_devices_the_reported_latency_lands_the_overdub_within_1_ms() {
+        // Exit criterion 3 on simulated hardware: two devices on separate clocks at different rates,
+        // through the real bridge, with nothing but the backend's own latency measurement.
+        let backend = SimBackend::new()
+            .with_input(SimDevice {
+                sample_rate: 44_100,
+                period_frames: 441,
+            })
+            .with_drift_ppm(120.0)
+            .with_jitter_ms(1.5);
+        let report = run(&backend, &Config::default(), &settled(), |_| {}).unwrap();
+        assert!(report.passed(), "{report}");
+        assert!(report.round_trip_frames > 0, "{report}");
+    }
+
+    #[test]
+    fn a_hidden_cable_delay_makes_overdubs_late_until_the_suggested_trim_is_saved() {
+        let backend = SimBackend::new()
+            .with_drift_ppm(-60.0)
+            .with_cable_delay(Duration::from_millis(5));
+        let report = run(&backend, &Config::default(), &settled(), |_| {}).unwrap();
+        assert!(!report.passed(), "{report}");
+        assert!((report.landing_error_ms() - 5.0).abs() <= 1.0, "{report}");
+        assert!((report.suggested_trim_ms() - 5.0).abs() <= 1.0, "{report}");
+
+        let trimmed = Config {
+            latency_trim_ms: report.suggested_trim_ms(),
+            ..Config::default()
+        };
+        let report = run(&backend, &trimmed, &settled(), |_| {}).unwrap();
+        assert!(report.passed(), "{report}");
     }
 
     #[test]

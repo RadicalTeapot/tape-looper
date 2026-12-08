@@ -59,6 +59,9 @@ const FILL_FILTER_SECONDS: f64 = 0.5;
 const LOOP_PERIOD_SECONDS: f64 = 30.0;
 /// Extra cushion in the ring beyond the worst-case block sizes, in seconds.
 const MARGIN_SECONDS: f64 = 0.002;
+/// How long priming watches the callbacks' phase before input starts playing, in seconds. See
+/// [`BridgeOutput::prime`].
+const PRIME_SECONDS: f64 = 0.2;
 
 /// Proportional gain, per second, for a critically damped loop.
 const KP: f64 = 2.0 * TAU / LOOP_PERIOD_SECONDS;
@@ -148,6 +151,7 @@ pub(crate) fn bridge(
         last_push: PushSnapshot::default(),
         frames_consumed: 0,
         priming: true,
+        prime: PrimeStats::default(),
         filtered_fill: target_fill as f64,
         integral: 0.0,
         monitor,
@@ -235,6 +239,8 @@ pub(crate) struct BridgeOutput {
     frames_consumed: u64,
     /// Waiting for the ring to reach its target before playing input.
     priming: bool,
+    /// What priming has learned so far.
+    prime: PrimeStats,
     /// Low-passed smoothed fill, in input frames.
     filtered_fill: f64,
     /// Integral of the fill error, in seconds × seconds. `KI * integral` is the drift estimate.
@@ -256,21 +262,16 @@ impl BridgeOutput {
 
         let mut available = self.available();
         if self.priming {
-            if available < self.target_fill {
+            if !self.prime(&mut available, frames, now) {
                 out.silence(frames);
                 self.publish(available);
                 return;
             }
-            self.skip(available - self.target_fill);
-            available = self.target_fill;
             self.priming = false;
-            self.filtered_fill = self.smoothed_fill(now);
             // The integral (the drift estimate) carries over a re-prime: the clocks haven't changed.
             self.resampler.reset();
         } else if available > self.resync_above {
-            self.skip(available - self.target_fill);
-            available = self.target_fill;
-            self.filtered_fill = self.smoothed_fill(now);
+            self.trim_to_target(&mut available, now);
         }
 
         self.steer(now, frames);
@@ -282,6 +283,7 @@ impl BridgeOutput {
         if available < needed {
             self.monitor.record_ring_underrun();
             self.priming = true;
+            self.prime = PrimeStats::default();
             out.silence(frames);
             self.publish(available);
             return;
@@ -338,6 +340,69 @@ impl BridgeOutput {
         self.consumer.slots() / self.channels
     }
 
+    /// One pull while priming; returns `true` when input should start playing, with the ring trimmed so
+    /// the smoothed fill (what the controller steers) starts at the target.
+    ///
+    /// The smoothed fill differs from the ring's raw fill by where the pull falls between two pushes
+    /// (up to half an input block either way) plus that moment's callback jitter. Trimming the raw fill
+    /// to the target left the controller up to half a block off; trimming on one smoothed reading left
+    /// it off by one reading's jitter. Either way it then spent about ten seconds pulling the fill in,
+    /// moving the input latency by as much and winding the drift estimate up by tens to hundreds of
+    /// ppm on the way.
+    ///
+    /// So once the ring holds a block more than the target, priming spends [`PRIME_SECONDS`] consuming
+    /// input at the nominal rate, as playing would, which holds the smoothed fill steady, and averages
+    /// it (read before each pull's consumption, as the controller reads it), which averages the jitter
+    /// out. Then it drops the average's excess over the target and input starts playing.
+    fn prime(&mut self, available: &mut usize, frames: usize, now: f64) -> bool {
+        if !self.prime.holding {
+            let hold = self.target_fill + self.max_input_block;
+            if *available < hold {
+                return false;
+            }
+            self.skip(*available - hold);
+            *available = hold;
+            self.prime.holding = true;
+        }
+        self.prime.fill_sum += self.smoothed_fill(now);
+        self.prime.pulls += 1;
+        self.prime.seconds += frames as f64 / self.output_rate;
+
+        if self.prime.seconds < PRIME_SECONDS {
+            // Consume what this pull would have, so the fill stays where it is being measured.
+            self.prime.owed += frames as f64 * self.input_rate / self.output_rate;
+            let take = (self.prime.owed.floor() as usize).min(*available);
+            self.skip(take);
+            *available -= take;
+            self.prime.owed -= take as f64;
+            return false;
+        }
+
+        let average = self.prime.fill_sum / f64::from(self.prime.pulls);
+        let max_pull = self.scratch.len() / self.channels;
+        let excess = (average - self.target_fill as f64).round().max(0.0) as usize;
+        let excess = excess.min(available.saturating_sub(max_pull));
+        self.skip(excess);
+        *available -= excess;
+        self.prime = PrimeStats::default();
+        self.filtered_fill = average - excess as f64;
+        true
+    }
+
+    /// Drops input so the smoothed fill (what the controller steers) is at the target, and restarts
+    /// the controller's fill filter there: the quick resync after the ring has piled up (an overflow
+    /// or a stalled output), where one reading is close enough. Never leaves less than one pull in the
+    /// ring.
+    fn trim_to_target(&mut self, available: &mut usize, now: f64) {
+        let fill = self.smoothed_fill(now);
+        let max_pull = self.scratch.len() / self.channels;
+        let excess = (fill - self.target_fill as f64).round().max(0.0) as usize;
+        let excess = excess.min(available.saturating_sub(max_pull));
+        self.skip(excess);
+        *available -= excess;
+        self.filtered_fill = self.smoothed_fill(now);
+    }
+
     /// Drops `frames` input frames from the ring.
     fn skip(&mut self, frames: usize) {
         if let Ok(chunk) = self.consumer.read_chunk(frames * self.channels) {
@@ -390,6 +455,20 @@ impl BridgeOutput {
     fn publish(&self, fill: usize) {
         self.monitor.set_ring_status(fill, self.drift_ppm());
     }
+}
+
+/// What priming has seen since the ring first held enough input.
+#[derive(Clone, Copy, Debug, Default)]
+struct PrimeStats {
+    /// The ring has reached a block over the target and is being held there.
+    holding: bool,
+    /// Sum of the smoothed fill over the pulls since, in input frames.
+    fill_sum: f64,
+    pulls: u32,
+    /// Output time those pulls covered.
+    seconds: f64,
+    /// Input frames owed to the nominal consumption, carried between pulls.
+    owed: f64,
 }
 
 /// What the input side last reported: when it pushed, and running totals.

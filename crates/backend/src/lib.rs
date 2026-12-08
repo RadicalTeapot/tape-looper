@@ -18,6 +18,11 @@
 //!
 //! - [`NullBackend`]: no hardware. A timer thread calls the callback at real-time pace with silent
 //!   input. Runs on every OS; used for running without a device and for tests.
+//! - [`SimBackend`]: no hardware either, but two simulated devices on separate clocks (drift, different
+//!   rates, callback jitter) joined by a simulated cable from the output back to the input, with
+//!   injectable stalls. Their callbacks run the same per-callback code and two-clock bridge as the
+//!   WASAPI backend, so drift correction, dropout detection and latency measurement can be tested on
+//!   every OS without a virtual cable driver.
 //! - [`WasapiBackend`] (Windows): WASAPI shared mode through `cpal`, with the input and output devices
 //!   chosen by the user. They are separate streams with separate callbacks, joined by the two-clock
 //!   bridge: a lock-free ring plus an always-on sinc resampler whose ratio is steered by how full the
@@ -31,14 +36,13 @@
 //!
 //! See `docs/SPEC.md`, "Audio I/O".
 
-// The two-clock bridge and the per-callback duplex code are pure Rust, so their tests run on any OS.
-// Only the WASAPI backend uses them.
-#[cfg(any(windows, test))]
+// The two-clock bridge and the per-callback duplex code are pure Rust. The WASAPI backend runs them on
+// real devices and the simulated backend on simulated ones, so they are built on every OS.
 mod bridge;
-#[cfg(any(windows, test))]
 mod duplex;
 mod null;
 mod process;
+mod sim;
 mod stream;
 mod types;
 #[cfg(windows)]
@@ -46,6 +50,7 @@ mod wasapi;
 
 pub use null::NullBackend;
 pub use process::{MAX_CHANNELS, Process};
+pub use sim::{SimBackend, SimDevice, Stall};
 pub use stream::{Health, Latency, RunningStream, StreamState};
 pub use types::{DeviceChoice, DeviceId, DeviceInfo, Direction, StreamConfig, StreamInfo};
 #[cfg(windows)]
@@ -63,7 +68,8 @@ static ALLOCATOR: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisable
 /// [`Process`] that will run on the audio thread. Called once, before audio starts, so it may allocate.
 pub type BuildProcess<'a> = Box<dyn FnOnce(&StreamInfo) -> Box<dyn Process> + 'a>;
 
-/// One audio system: WASAPI on Windows, PipeWire on Linux, or [`NullBackend`] anywhere.
+/// One audio system: WASAPI on Windows, PipeWire on Linux, or [`NullBackend`] or [`SimBackend`]
+/// anywhere.
 pub trait AudioBackend {
     /// Input and output devices the user can pick. Empty on Linux, where the app is one PipeWire node
     /// and its ports are patched in the PipeWire graph instead.

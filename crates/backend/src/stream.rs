@@ -153,19 +153,16 @@ impl Monitor {
     }
 
     /// Counts one time the output side found too little input in the ring.
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn record_ring_underrun(&self) {
         self.ring_underruns.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Counts one time the input side found the ring full.
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn record_ring_overflow(&self) {
         self.ring_overflows.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Publishes the ring's fill and the current drift estimate.
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn set_ring_status(&self, fill_frames: usize, drift_ppm: f64) {
         self.ring_fill_frames.store(
             u32::try_from(fill_frames).unwrap_or(u32::MAX),

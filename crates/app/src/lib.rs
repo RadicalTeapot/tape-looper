@@ -13,8 +13,10 @@
 //!   latency trim. It talks to the engine only through the engine's command queue and status atomics.
 //! - Two subcommands check the POC 1 exit criteria on real hardware: [`soak`] (no dropouts or bridge
 //!   faults over 30 minutes of recording and overdubbing) and [`loopback`] (an overdubbed click lands
-//!   within 1 ms of the original). Their logic is tested here on the backend's `NullBackend`, with a
-//!   simulated cable for the loopback test.
+//!   within 1 ms of the original). They are tested here without hardware on the backend's
+//!   `SimBackend`: two simulated devices on drifting clocks, joined by a simulated cable, run through
+//!   the same two-clock bridge as WASAPI, with stalls injected to check that faults are caught.
+//!   `--sim` runs them the same way from the command line.
 //! - [`cli`] parses the command line.
 //!
 //! There is no worker thread yet: POC 1 has no files to read or write on the audio path. It arrives with
@@ -40,7 +42,7 @@ use std::process::ExitCode;
 
 use backend::{AudioBackend, Direction};
 
-use crate::audio::{Audio, open_backend};
+use crate::audio::{Audio, BackendChoice, open_backend};
 use crate::cli::{Cli, Mode, Options, USAGE};
 use crate::config::Config;
 
@@ -100,10 +102,10 @@ fn load_config(options: &Options) -> (Config, Option<PathBuf>, Option<String>) {
 }
 
 fn backend_for(options: &Options) -> Result<Box<dyn AudioBackend>, String> {
-    if !options.null && !cfg!(windows) {
+    if options.backend == BackendChoice::System && !cfg!(windows) {
         eprintln!("The PipeWire backend is not built yet; running with no audio device.");
     }
-    open_backend(options.null).map_err(|e| format!("Could not open the audio system: {e}"))
+    open_backend(options.backend).map_err(|e| format!("Could not open the audio system: {e}"))
 }
 
 fn run_window(options: &Options) -> ExitCode {

@@ -31,6 +31,12 @@ tape-looper loopback-test        with a cable from output to input: measure the 
 Every command takes `--input ID` and `--output ID` (for this run only), `--null` (no audio device) and
 `--config PATH`. Through cargo: `cargo run -p app -- soak --minutes 30`.
 
+`--sim` runs on two simulated devices instead: separate clocks, joined by a simulated cable from the
+output back to the input, through the same drift-correcting bridge as WASAPI. `--sim-drift-ppm N` sets
+how far the input clock runs from the output's, and `--sim-cable-ms N` gives the cable a delay no
+timestamp shows (like a real interface's converters), so `loopback-test --sim --sim-cable-ms 3` shows
+an overdub landing 3 ms late and suggests the trim. No audio device is opened.
+
 Settings live in `%LOCALAPPDATA%\Tape Looper\config.json` (Windows) or `~/.config/tape-looper/config.json`
 (Linux): input and output device IDs, sample rate, period, and the latency trim in milliseconds.
 
