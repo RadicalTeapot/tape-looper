@@ -2,7 +2,7 @@
 
 use std::any::Any;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::{Direction, StreamInfo};
@@ -106,6 +106,8 @@ pub(crate) struct Monitor {
     state: AtomicU8,
     callbacks: AtomicU64,
     xruns: AtomicU64,
+    /// Set once the input side has dropped its warm-up packets.
+    input_started: AtomicBool,
     ring_underruns: AtomicU64,
     ring_overflows: AtomicU64,
     ring_fill_frames: AtomicU32,
@@ -150,6 +152,21 @@ impl Monitor {
     /// Counts one dropout.
     pub(crate) fn record_xrun(&self) {
         self.xruns.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Notes that the input side has finished its warm-up and is feeding the bridge.
+    pub(crate) fn mark_input_started(&self) {
+        self.input_started.store(true, Ordering::Release);
+    }
+
+    /// Counts a gap the input driver reported, unless the input side is still warming up. Drivers
+    /// may flag a discontinuity on one of the first packets after the stream starts (a PreSonus
+    /// Studio 68c does every time). Those packets are dropped unheard, so the gap loses nothing.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn record_input_xrun(&self) {
+        if self.input_started.load(Ordering::Acquire) {
+            self.record_xrun();
+        }
     }
 
     /// Counts one time the output side found too little input in the ring.

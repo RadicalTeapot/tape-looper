@@ -65,17 +65,20 @@ pub(crate) struct InputSide {
     scratch: Vec<f32>,
     device_latency: Option<f64>,
     shared_latency: Arc<SharedSeconds>,
+    monitor: Arc<Monitor>,
     /// Packets left to drop before timestamps are trusted.
     warm_up: u32,
 }
 
 impl InputSide {
-    /// Allocates the conversion buffer; call before audio starts.
+    /// Allocates the conversion buffer; call before audio starts. `monitor` is told when the warm-up
+    /// ends (see [`Monitor::record_input_xrun`]).
     pub(crate) fn new(
         bridge: BridgeInput,
         device_channels: usize,
         rate: u32,
         shared_latency: Arc<SharedSeconds>,
+        monitor: Arc<Monitor>,
     ) -> Self {
         Self {
             bridge,
@@ -84,6 +87,7 @@ impl InputSide {
             scratch: vec![0.0; INPUT_SCRATCH_FRAMES * device_channels.max(1)],
             device_latency: None,
             shared_latency,
+            monitor,
             warm_up: WARM_UP_CALLBACKS,
         }
     }
@@ -105,6 +109,9 @@ impl InputSide {
         }
         if self.warm_up > 0 {
             self.warm_up -= 1;
+            if self.warm_up == 0 {
+                self.monitor.mark_input_started();
+            }
             return;
         }
 
@@ -445,6 +452,43 @@ mod tests {
 
     /// Both sides wired through a bridge, driven with fake timestamps like WASAPI would: input packets
     /// of 480 frames captured 6 ms before their callback, output blocks played 20 ms after theirs.
+    /// A driver may flag a gap on one of the first input packets (a Studio 68c does on every start).
+    /// Those packets are dropped unheard, so the gap is not a dropout; one after the warm-up is.
+    #[test]
+    fn input_gaps_count_as_dropouts_only_after_the_warm_up() {
+        let monitor = monitor();
+        let (bridge_in, _bridge_out) = bridge(
+            &BridgeConfig {
+                channels: 1,
+                input_rate: RATE,
+                output_rate: RATE,
+                max_input_block: 480,
+                max_output_block: 480,
+            },
+            Arc::clone(&monitor),
+        )
+        .unwrap();
+        let mut input = InputSide::new(
+            bridge_in,
+            1,
+            RATE,
+            SharedSeconds::unknown(),
+            Arc::clone(&monitor),
+        );
+        let packet = vec![0.0f32; 480];
+        // cpal reports a packet's gap before handing over its data, so a gap reported while the
+        // last warm-up packet is still to come belongs to a dropped packet.
+        for k in 0..WARM_UP_CALLBACKS {
+            monitor.record_input_xrun();
+            let t = f64::from(k) * 0.01;
+            input.capture(&packet, |s| s, t + 0.01, t);
+        }
+        assert_eq!(monitor.health().xruns, 0);
+
+        monitor.record_input_xrun();
+        assert_eq!(monitor.health().xruns, 1);
+    }
+
     #[test]
     fn input_reaches_the_process_and_round_trip_latency_adds_up() {
         let monitor = monitor();
@@ -460,7 +504,13 @@ mod tests {
         )
         .unwrap();
         let shared = SharedSeconds::unknown();
-        let mut input = InputSide::new(bridge_in, 1, RATE, Arc::clone(&shared));
+        let mut input = InputSide::new(
+            bridge_in,
+            1,
+            RATE,
+            Arc::clone(&shared),
+            Arc::clone(&monitor),
+        );
 
         let peak = Arc::new(Mutex::new(0.0f32));
         let sink = Arc::clone(&peak);
@@ -533,7 +583,13 @@ mod tests {
         )
         .unwrap();
         let shared = SharedSeconds::unknown();
-        let mut input = InputSide::new(bridge_in, 2, RATE, Arc::clone(&shared));
+        let mut input = InputSide::new(
+            bridge_in,
+            2,
+            RATE,
+            Arc::clone(&shared),
+            Arc::clone(&monitor),
+        );
         let mut output = OutputSide::new(OutputSetup {
             process: Box::new(|_: &[&[f32]], _: &mut [&mut [f32]]| {}),
             bridge: Some(bridge_out),

@@ -229,6 +229,7 @@ impl AudioBackend for WasapiBackend {
                     input.device_channels,
                     input.rate,
                     Arc::clone(&input_latency),
+                    Arc::clone(&monitor),
                 );
                 if input.handoff.push((side, clock)).is_err() {
                     unreachable!("the input handoff slot is empty");
@@ -369,7 +370,10 @@ where
 /// Counts dropouts and flags lost devices. Runs on the stream's thread.
 fn on_stream_error(monitor: &Monitor, error: &cpal::Error, direction: Direction) {
     match error.kind() {
-        ErrorKind::Xrun => monitor.record_xrun(),
+        ErrorKind::Xrun => match direction {
+            Direction::Input => monitor.record_input_xrun(),
+            Direction::Output => monitor.record_xrun(),
+        },
         ErrorKind::DeviceNotAvailable | ErrorKind::StreamInvalidated => {
             monitor.set_device_lost(direction);
         }

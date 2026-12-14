@@ -197,7 +197,8 @@ fn fall_back_if_missing(
                 .any(|d| d.direction == direction && &d.id == id)
         {
             notes.push(format!(
-                "The {} device in the config file ({}) was not found; using the default.",
+                "The chosen {} device ({}) was not found, so the default is used instead. It may be \
+                 unplugged, or its ID may have changed (`tape-looper devices` lists the current IDs).",
                 DirectionName(direction),
                 id.as_str()
             ));
@@ -303,6 +304,9 @@ mod tests {
         assert_eq!(audio.notes().len(), 1);
         assert!(audio.notes()[0].contains("input device"));
         assert!(audio.notes()[0].contains("unplugged-interface"));
+        // The ID may come from the command line as well as the config file: the note must not
+        // claim one or the other.
+        assert!(!audio.notes()[0].contains("config file"));
     }
 
     #[test]

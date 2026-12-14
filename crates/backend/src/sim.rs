@@ -272,6 +272,7 @@ impl AudioBackend for SimBackend {
                 config.input_channels,
                 input.sample_rate,
                 Arc::clone(&input_latency),
+                Arc::clone(&monitor),
             );
             let true_rate = f64::from(input.sample_rate) * (1.0 + self.drift_ppm * 1e-6);
             (
