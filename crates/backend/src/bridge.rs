@@ -57,8 +57,12 @@ const FILL_FILTER_SECONDS: f64 = 0.5;
 /// Natural period of the control loop, in seconds. Slow enough that ratio changes are inaudible, fast
 /// enough to settle well within a minute.
 const LOOP_PERIOD_SECONDS: f64 = 30.0;
-/// Extra cushion in the ring beyond the worst-case block sizes, in seconds.
-const MARGIN_SECONDS: f64 = 0.002;
+/// Extra cushion in the ring beyond the worst-case block sizes, in seconds: how late an input packet
+/// may come without the ring running dry. A Studio 68c on Windows delivers the odd packet 13 to 15 ms
+/// late (seen in 30-minute soaks); 2 ms left the ring 70 to 190 frames short each time. The cushion
+/// adds as much to the input latency, which the measured latency includes, so overdubs still land
+/// in place.
+const MARGIN_SECONDS: f64 = 0.015;
 /// How long priming watches the callbacks' phase before input starts playing, in seconds. See
 /// [`BridgeOutput::prime`].
 const PRIME_SECONDS: f64 = 0.2;

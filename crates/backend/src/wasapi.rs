@@ -142,12 +142,15 @@ impl AudioBackend for WasapiBackend {
         let output_format = output_device
             .default_output_config()
             .map_err(device_error)?;
+        let output_rate = config.sample_rate.unwrap_or(output_format.sample_rate());
         let output_config = cpal::StreamConfig {
             channels: output_format.channels(),
-            sample_rate: config.sample_rate.unwrap_or(output_format.sample_rate()),
-            buffer_size,
+            sample_rate: output_rate,
+            buffer_size: config.output_buffer.map_or(buffer_size, |duration| {
+                let frames = (duration.as_secs_f64() * f64::from(output_rate)).round();
+                BufferSize::Fixed(frames.clamp(1.0, f64::from(u32::MAX)) as u32)
+            }),
         };
-        let output_rate = output_config.sample_rate;
         let output_name = output_device.to_string();
 
         let input_device = if config.input_channels > 0 {

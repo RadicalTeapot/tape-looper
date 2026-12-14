@@ -1,4 +1,4 @@
-//! The config file: which audio devices to open and the manual latency trim.
+//! The config file: which audio devices to open, the output buffer depth and the manual latency trim.
 //!
 //! It lives at `%LOCALAPPDATA%\Tape Looper\config.json` on Windows and
 //! `$XDG_CONFIG_HOME/tape-looper/config.json` (or `~/.config/tape-looper/config.json`) on Linux. Every
@@ -11,6 +11,7 @@
 //!   "output_device": "{0.0.0.00000000}.{8d2a1f0c-...}",
 //!   "sample_rate": null,
 //!   "period_frames": null,
+//!   "output_buffer_ms": null,
 //!   "latency_trim_ms": 1.5
 //! }
 //! ```
@@ -19,6 +20,7 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use backend::{DeviceChoice, DeviceId, StreamConfig};
 use serde::{Deserialize, Serialize};
@@ -35,6 +37,11 @@ pub struct Config {
     pub sample_rate: Option<u32>,
     /// Device period in frames, or `None` for the device default.
     pub period_frames: Option<u32>,
+    /// How much audio the output device's buffer holds, in milliseconds, or `None` for the device
+    /// default (Windows only). Callbacks still come once per device period; a deeper buffer rides
+    /// out late callbacks (a dropout otherwise) and adds as much output latency. A value that is not
+    /// a positive number counts as `None`.
+    pub output_buffer_ms: Option<f32>,
     /// Added to the latency the backend reports, in milliseconds, before it is used to place overdubs.
     /// Positive if overdubs land late, negative if they land early. `tape-looper loopback-test`
     /// measures it.
@@ -94,6 +101,10 @@ impl Config {
             output: choice(&self.output_device),
             sample_rate: self.sample_rate,
             period_frames: self.period_frames,
+            output_buffer: self
+                .output_buffer_ms
+                .filter(|ms| *ms > 0.0)
+                .and_then(|ms| Duration::try_from_secs_f64(f64::from(ms) / 1e3).ok()),
             ..StreamConfig::default()
         }
     }
@@ -146,6 +157,7 @@ mod tests {
             output_device: Some("out-id".to_owned()),
             sample_rate: Some(44_100),
             period_frames: Some(256),
+            output_buffer_ms: Some(30.0),
             latency_trim_ms: -2.5,
         };
         config.save(&path).unwrap();
@@ -197,6 +209,33 @@ mod tests {
             (stream.sample_rate, stream.period_frames),
             (None, Some(128))
         );
+        assert_eq!(stream.output_buffer, None, "the device default");
+    }
+
+    #[test]
+    fn the_output_buffer_is_passed_on_in_milliseconds_and_nonsense_means_the_default() {
+        let with = |ms| {
+            Config {
+                output_buffer_ms: Some(ms),
+                ..Config::default()
+            }
+            .stream_config()
+            .output_buffer
+        };
+        assert_eq!(with(30.0), Some(Duration::from_millis(30)));
+        assert_eq!(with(0.0), None);
+        assert_eq!(with(-5.0), None);
+        assert_eq!(with(f32::NAN), None);
+        assert_eq!(with(f32::INFINITY), None);
+    }
+
+    #[test]
+    fn an_older_file_without_the_output_buffer_still_loads() {
+        let config: Config =
+            serde_json::from_str(r#"{ "period_frames": null, "latency_trim_ms": 12.4375 }"#)
+                .unwrap();
+        assert_eq!(config.output_buffer_ms, None);
+        assert_eq!(config.latency_trim_ms, 12.4375);
     }
 
     #[test]

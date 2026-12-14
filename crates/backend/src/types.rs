@@ -1,5 +1,7 @@
 //! Devices, stream requests and what a backend agreed to.
 
+use std::time::Duration;
+
 /// A device's identifier, stable across restarts where the platform allows, so settings can remember
 /// the user's choice. Opaque: compare it, store it as a string, but don't parse it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -71,6 +73,13 @@ pub struct StreamConfig {
     pub sample_rate: Option<u32>,
     /// Device period in frames, or `None` for the device default.
     pub period_frames: Option<u32>,
+    /// How much audio the output device's buffer holds, or `None` for the device default (Windows
+    /// only; other backends ignore it). WASAPI still calls back once per device period, so blocks stay
+    /// the same size; a deeper buffer lets a callback come later without the device running dry, at
+    /// the cost of as much output latency (which the measured latency includes). Overrides
+    /// `period_frames` for the output on Windows, where cpal passes either one to WASAPI as the buffer
+    /// size.
+    pub output_buffer: Option<Duration>,
 }
 
 impl Default for StreamConfig {
@@ -82,6 +91,7 @@ impl Default for StreamConfig {
             output_channels: 2,
             sample_rate: None,
             period_frames: None,
+            output_buffer: None,
         }
     }
 }
