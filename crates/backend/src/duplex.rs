@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::Process;
 use crate::bridge::{BridgeInput, BridgeOutput};
 use crate::process::{Planar, call_process};
-use crate::stream::{Latency, Monitor};
+use crate::stream::{LATE_CALLBACK_US, Latency, Monitor};
 
 /// Time constant of the smoothing on latency measurements, in seconds.
 const LATENCY_SMOOTHING_SECONDS: f64 = 1.0;
@@ -68,6 +68,8 @@ pub(crate) struct InputSide {
     monitor: Arc<Monitor>,
     /// Packets left to drop before timestamps are trusted.
     warm_up: u32,
+    /// When the previous packet's callback ran, and how long that packet lasted, in seconds.
+    previous: Option<(f64, f64)>,
 }
 
 impl InputSide {
@@ -89,13 +91,15 @@ impl InputSide {
             shared_latency,
             monitor,
             warm_up: WARM_UP_CALLBACKS,
+            previous: None,
         }
     }
 
     /// Handles one input packet: `data` is interleaved, `to_f32` converts one device sample. `callback`
     /// is when the callback ran, read from the clock as it starts (not a time the device reported,
     /// which can lag), and `capture` when the packet's first frame was captured, in seconds.
-    /// The first [`WARM_UP_CALLBACKS`] packets are dropped.
+    /// The first [`WARM_UP_CALLBACKS`] packets are dropped. A packet whose callback comes more than
+    /// [`LATE_CALLBACK_US`] after the previous packet's length is counted as late.
     pub(crate) fn capture<T: Copy>(
         &mut self,
         data: &[T],
@@ -114,6 +118,14 @@ impl InputSide {
             }
             return;
         }
+
+        if let Some((previous, length)) = self.previous {
+            let lateness = callback - previous - length;
+            if lateness > late_seconds() {
+                self.monitor.record_late_input(lateness);
+            }
+        }
+        self.previous = Some((callback, frames as f64 / self.rate));
 
         // Latency of the packet's middle frame, so it averages over the packet like the bridge's own
         // latency does.
@@ -202,7 +214,8 @@ impl OutputSide {
     ///
     /// A dropout is counted when this block starts playing later than the previous one ends (the
     /// device played silence in between) and this callback came at least that much later than one
-    /// period after the previous one: the silence is ours. Gaps with on-time callbacks are not
+    /// period after the previous one: the silence is ours. A callback more than [`LATE_CALLBACK_US`]
+    /// late is counted as late either way. Gaps with on-time callbacks are not
     /// counted: a Bluetooth output's reported position stalls for about 250 ms while its link starts,
     /// so every block then seems to start a period late although audio flows (it is being queued, and
     /// the output latency grows by as much). Glitches inside a device or its driver are not seen.
@@ -222,7 +235,10 @@ impl OutputSide {
                 let gap = playback - expected;
                 let lateness = callback - previous - self.max_block as f64 / self.rate;
                 if gap > XRUN_TOLERANCE_SECONDS && lateness + XRUN_TOLERANCE_SECONDS >= gap {
-                    self.monitor.record_xrun();
+                    self.monitor.record_output_xrun(gap, lateness);
+                }
+                if lateness > late_seconds() {
+                    self.monitor.record_late_output(lateness);
                 }
             }
             self.publish_latency(callback, playback, total);
@@ -279,6 +295,11 @@ impl OutputSide {
             output_frames: to_frames(output * self.rate),
         });
     }
+}
+
+/// [`LATE_CALLBACK_US`] in seconds.
+fn late_seconds() -> f64 {
+    f64::from(LATE_CALLBACK_US) / 1e6
 }
 
 fn to_frames(frames: f64) -> u32 {
@@ -377,6 +398,16 @@ mod tests {
         // Catching up: back-to-back callbacks, no new gap.
         side.render(&mut data, late + 0.001, late + 0.020);
         assert_eq!(monitor.health().xruns, 1);
+
+        // The dropout's details: the block started 29 ms after the expected 0.131 s, and the
+        // callback came 50 ms late. Both count as one late callback, the catch-up callback not.
+        let faults = monitor.health().faults;
+        assert_eq!(faults.last_xrun_gap_us, 29_000);
+        assert_eq!(faults.last_xrun_lateness_us, 50_000);
+        assert_eq!(
+            (faults.late_outputs, faults.last_late_output_us),
+            (1, 50_000)
+        );
     }
 
     /// A late callback whose block still plays on time (a deep device buffer absorbed it, as on a
@@ -487,6 +518,46 @@ mod tests {
 
         monitor.record_input_xrun();
         assert_eq!(monitor.health().xruns, 1);
+    }
+
+    /// Input packets 10 ms apart are on time, give or take a millisecond of jitter; one that comes
+    /// 15 ms after the previous one's end is counted late. The warm-up packets are not checked.
+    #[test]
+    fn late_input_packets_are_counted_with_their_lateness() {
+        let monitor = monitor();
+        let (bridge_in, _bridge_out) = bridge(
+            &BridgeConfig {
+                channels: 1,
+                input_rate: RATE,
+                output_rate: RATE,
+                max_input_block: 480,
+                max_output_block: 480,
+            },
+            Arc::clone(&monitor),
+        )
+        .unwrap();
+        let mut input = InputSide::new(
+            bridge_in,
+            1,
+            RATE,
+            SharedSeconds::unknown(),
+            Arc::clone(&monitor),
+        );
+        let packet = vec![0.0f32; 480];
+        // A stalled warm-up packet, then steady packets with 1 ms of jitter.
+        input.capture(&packet, |s| s, 0.0, 0.0);
+        input.capture(&packet, |s| s, 0.5, 0.01);
+        for k in 2..20 {
+            let t = f64::from(k) * 0.01;
+            let jitter = if k % 2 == 0 { 0.001 } else { 0.0 };
+            input.capture(&packet, |s| s, 0.5 + t + jitter, t);
+        }
+        assert_eq!(monitor.health().faults.late_inputs, 0);
+
+        // Due at 0.70 s (the previous packet's callback, 0.69 s, plus 10 ms); comes at 0.715 s.
+        input.capture(&packet, |s| s, 0.5 + 0.215, 0.20);
+        let faults = monitor.health().faults;
+        assert_eq!((faults.late_inputs, faults.last_late_input_us), (1, 15_000));
     }
 
     #[test]

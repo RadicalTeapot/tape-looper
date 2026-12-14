@@ -281,7 +281,14 @@ impl BridgeOutput {
         let _ = self.resampler.set_chunk_size(frames);
         let needed = self.resampler.input_frames_next();
         if available < needed {
-            self.monitor.record_ring_underrun();
+            // `steer` has just refreshed `last_push`.
+            let input_age = if self.last_push.pushes == 0 {
+                0.0
+            } else {
+                now - self.last_push.time
+            };
+            self.monitor
+                .record_ring_underrun(needed - available, input_age);
             self.priming = true;
             self.prime = PrimeStats::default();
             out.silence(frames);

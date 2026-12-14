@@ -16,4 +16,6 @@ rubato = "5.1"
 assert_no_alloc = "1.1"
 
 [target."cfg(windows)".dependencies]
-cpal = "0.18.2"
+# `realtime`: cpal registers its WASAPI threads with MMCSS (task "Audio"; if that fails, time-critical
+# thread priority) so other load cannot delay them. Pulls in `audio_thread_priority`.
+cpal = { version = "0.18.2", features = ["realtime"] }

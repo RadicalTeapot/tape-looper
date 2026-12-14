@@ -546,6 +546,11 @@ fn input_stall_counts_an_underrun_then_recovers() {
     sim.run(6.0, &mut signal, &mut |_| {});
     let underruns = sim.health().ring_underruns;
     assert!(underruns >= 1, "the stall should be counted");
+    // The ring ran dry well into the 200 ms stall, once its cushion of more than a block was gone.
+    let faults = sim.health().faults;
+    assert!(faults.last_underrun_short_frames > 0, "{faults:?}");
+    let age = faults.last_underrun_input_age_us;
+    assert!((10_000..200_000).contains(&age), "{faults:?}");
 
     let mut loud_at_end = false;
     sim.run(20.0, &mut signal, &mut |pulled| {

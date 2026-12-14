@@ -53,7 +53,7 @@ mod wasapi;
 pub use null::NullBackend;
 pub use process::{MAX_CHANNELS, Process};
 pub use sim::{SimBackend, SimDevice, Stall};
-pub use stream::{Health, Latency, RunningStream, StreamState};
+pub use stream::{Faults, Health, LATE_CALLBACK_US, Latency, RunningStream, StreamState};
 pub use types::{DeviceChoice, DeviceId, DeviceInfo, Direction, StreamConfig, StreamInfo};
 #[cfg(windows)]
 pub use wasapi::WasapiBackend;

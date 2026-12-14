@@ -128,7 +128,9 @@ impl fmt::Display for SoakReport {
 }
 
 /// Runs a soak on `audio`, calling `progress` with a line every
-/// [`progress_every`](SoakOptions::progress_every).
+/// [`progress_every`](SoakOptions::progress_every), and with a line for each fault as it happens
+/// (see [`readout::faults`]): its time since the start to the millisecond, give or take one 10 ms
+/// tick, the track's state, and the fault's details. Faults during the warm-up are marked so.
 pub fn run(audio: &mut Audio, options: &SoakOptions, mut progress: impl FnMut(&str)) -> SoakReport {
     const TICK: Duration = Duration::from_millis(10);
     let start = Instant::now();
@@ -142,6 +144,7 @@ pub fn run(audio: &mut Audio, options: &SoakOptions, mut progress: impl FnMut(&s
     let (mut commands, mut refused) = (0, 0);
     let mut recording = Duration::ZERO;
     let mut last_tick = start;
+    let mut previous_health = audio.health();
 
     loop {
         let now = Instant::now();
@@ -161,6 +164,15 @@ pub fn run(audio: &mut Audio, options: &SoakOptions, mut progress: impl FnMut(&s
             at_warm_up = Some(health);
         }
         let health = audio.health();
+        for fault in readout::faults(&previous_health, &health) {
+            let warm_up = if now < warm_end { " (warm-up)" } else { "" };
+            progress(&format!(
+                "{}  {:<20} {fault}{warm_up}",
+                clock(now - start),
+                readout::state(status.state, true)
+            ));
+        }
+        previous_health = health;
         if now >= end || matches!(health.state, StreamState::DeviceLost(_)) {
             break;
         }
@@ -199,6 +211,17 @@ pub fn run(audio: &mut Audio, options: &SoakOptions, mut progress: impl FnMut(&s
         refused,
         recording,
     }
+}
+
+/// `"  4:12.345"`: minutes, seconds and milliseconds.
+fn clock(elapsed: Duration) -> String {
+    let millis = elapsed.as_millis();
+    format!(
+        "{:3}:{:02}.{:03}",
+        millis / 60_000,
+        millis / 1000 % 60,
+        millis % 1000
+    )
 }
 
 /// The soak's command script: a seeded random walk over the transport that keeps the track recording
@@ -286,7 +309,14 @@ mod tests {
             drift_ppm: 0.0,
             worst_callback_us: 500,
             budget_us: 10_000,
+            faults: backend::Faults::default(),
         }
+    }
+
+    #[test]
+    fn fault_times_read_as_minutes_seconds_and_milliseconds() {
+        assert_eq!(clock(Duration::from_millis(252_345)), "  4:12.345");
+        assert_eq!(clock(Duration::from_millis(7)), "  0:00.007");
     }
 
     fn report(at_warm_up: Health, at_end: Health) -> SoakReport {

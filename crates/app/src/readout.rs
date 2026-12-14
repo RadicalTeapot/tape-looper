@@ -78,9 +78,144 @@ pub fn health(health: &Health) -> String {
     )
 }
 
+/// One line per kind of fault that happened between two health readings, with the details of the
+/// latest one, such as `"ring ran dry: 112 frames short, last input packet 21.3 ms before"`. Empty if
+/// nothing happened. A count above one is shown as `"×3"`; the details are then the latest one's.
+pub fn faults(before: &Health, after: &Health) -> Vec<String> {
+    let (old, new) = (&before.faults, &after.faults);
+    let ms = |us: u32| f64::from(us) / 1e3;
+    let times = |n: u64| {
+        if n > 1 {
+            format!(" ×{n}")
+        } else {
+            String::new()
+        }
+    };
+    let mut lines = Vec::new();
+    let mut add = |count: u64, text: String| {
+        if count > 0 {
+            lines.push(text.replacen("{times}", &times(count), 1));
+        }
+    };
+
+    let output_xruns = new.output_xruns.saturating_sub(old.output_xruns);
+    let input_xruns = new.input_xruns.saturating_sub(old.input_xruns);
+    let other_xruns = after
+        .xruns
+        .saturating_sub(before.xruns)
+        .saturating_sub(output_xruns + input_xruns);
+    add(
+        output_xruns,
+        format!(
+            "output dropout{{times}}: block played {:.1} ms after the previous one ended, callback {:.1} ms late",
+            ms(new.last_xrun_gap_us),
+            ms(new.last_xrun_lateness_us)
+        ),
+    );
+    add(input_xruns, "input driver flagged a gap{times}".to_owned());
+    add(other_xruns, "output driver flagged a gap{times}".to_owned());
+    add(
+        after.ring_underruns.saturating_sub(before.ring_underruns),
+        format!(
+            "ring ran dry{{times}}: {} frames short, last input packet {:.1} ms before",
+            new.last_underrun_short_frames,
+            ms(new.last_underrun_input_age_us)
+        ),
+    );
+    add(
+        after.ring_overflows.saturating_sub(before.ring_overflows),
+        "ring overflowed{times}".to_owned(),
+    );
+    add(
+        new.late_inputs.saturating_sub(old.late_inputs),
+        format!(
+            "late input packet{{times}}: {:.1} ms late",
+            ms(new.last_late_input_us)
+        ),
+    );
+    add(
+        new.late_outputs.saturating_sub(old.late_outputs),
+        format!(
+            "late output callback{{times}}: {:.1} ms late",
+            ms(new.last_late_output_us)
+        ),
+    );
+    add(
+        new.slow_callbacks.saturating_sub(old.slow_callbacks),
+        format!(
+            "slow process call{{times}}: {:.2} ms of a {:.2} ms budget",
+            ms(new.last_slow_callback_us),
+            ms(after.budget_us)
+        ),
+    );
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use backend::Faults;
+
+    fn quiet() -> Health {
+        Health {
+            state: StreamState::Running,
+            callbacks: 100,
+            xruns: 1,
+            ring_underruns: 0,
+            ring_overflows: 0,
+            ring_fill_frames: 400,
+            drift_ppm: 0.0,
+            worst_callback_us: 450,
+            budget_us: 10_000,
+            faults: Faults {
+                input_xruns: 1,
+                ..Faults::default()
+            },
+        }
+    }
+
+    #[test]
+    fn no_change_means_no_fault_lines() {
+        assert!(faults(&quiet(), &quiet()).is_empty());
+    }
+
+    #[test]
+    fn each_kind_of_fault_gets_a_line_with_its_latest_details() {
+        let before = quiet();
+        let after = Health {
+            xruns: before.xruns + 4,
+            ring_underruns: 1,
+            ring_overflows: 2,
+            faults: Faults {
+                input_xruns: 2,
+                output_xruns: 2,
+                last_xrun_gap_us: 9_800,
+                last_xrun_lateness_us: 16_400,
+                late_outputs: 1,
+                last_late_output_us: 16_400,
+                late_inputs: 1,
+                last_late_input_us: 11_400,
+                last_underrun_short_frames: 112,
+                last_underrun_input_age_us: 21_300,
+                slow_callbacks: 1,
+                last_slow_callback_us: 16_390,
+            },
+            ..before
+        };
+        assert_eq!(
+            faults(&before, &after),
+            [
+                "output dropout ×2: block played 9.8 ms after the previous one ended, callback 16.4 ms late",
+                "input driver flagged a gap",
+                "output driver flagged a gap",
+                "ring ran dry: 112 frames short, last input packet 21.3 ms before",
+                "ring overflowed ×2",
+                "late input packet: 11.4 ms late",
+                "late output callback: 16.4 ms late",
+                "slow process call: 16.39 ms of a 10.00 ms budget",
+            ]
+        );
+    }
 
     #[test]
     fn levels_and_times_read_naturally() {
