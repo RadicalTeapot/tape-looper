@@ -242,8 +242,13 @@ Goal: audio in, audio out, one loop, on both OSes.
 Exit criteria:
 
 - [ ] 30 minutes without xruns at a 256-frame quantum (Linux) and the default shared-mode period (Windows)
+
+    Linux: passed on 15 Dec 2026. 30 minutes at 256 frames and 48 kHz, 0 xruns, on one device (Studio 68c in and out) and on two (laptop mic in, Studio 68c out). The node also showed up and was patched in the graph as expected.
+
 - [ ] Windows with two different devices: 30 minutes without the ring running dry or overflowing
 - [ ] A click overdubbed against an existing click lands within 1 ms of it after latency compensation
+
+    Linux: passed on 15 Dec 2026 through a cable from Studio 68c output 1 to input 1. The click landed 1 frame (0.02 ms) from the original with a +2.1 ms trim; PipeWire's reported latency misses the interface's own delay, so the trim is needed. The `--wire` check inside PipeWire also passes.
 
 ### POC 2: Tape engine
 
