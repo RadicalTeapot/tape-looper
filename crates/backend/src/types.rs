@@ -69,9 +69,13 @@ pub struct StreamConfig {
     pub input_channels: usize,
     /// Output channels handed to [`Process`](crate::Process), 1 to [`MAX_CHANNELS`](crate::MAX_CHANNELS).
     pub output_channels: usize,
-    /// Sample rate in Hz, or `None` for the output device's own rate.
+    /// Sample rate in Hz, or `None` for the output device's own rate. On Linux, `None` follows the
+    /// PipeWire graph's rate; a rate asks the graph for it, and the stream fails to start if the graph
+    /// runs at another one.
     pub sample_rate: Option<u32>,
-    /// Device period in frames, or `None` for the device default.
+    /// Device period in frames, or `None` for the device default. On Linux, the quantum the node asks
+    /// the PipeWire graph for (default 256 frames); the graph may still run shorter cycles if another
+    /// node asks for them.
     pub period_frames: Option<u32>,
     /// How much audio the output device's buffer holds, or `None` for the device default (Windows
     /// only; other backends ignore it). WASAPI still calls back once per device period, so blocks stay

@@ -33,9 +33,11 @@ pub struct Config {
     pub input_device: Option<String>,
     /// The output device's ID, or `None` for the system default.
     pub output_device: Option<String>,
-    /// Sample rate in Hz, or `None` for the output device's own rate.
+    /// Sample rate in Hz, or `None` for the output device's own rate (on Linux, the PipeWire graph's
+    /// rate).
     pub sample_rate: Option<u32>,
-    /// Device period in frames, or `None` for the device default.
+    /// Device period in frames, or `None` for the device default (on Linux, the PipeWire quantum the
+    /// node asks for, 256 frames by default).
     pub period_frames: Option<u32>,
     /// How much audio the output device's buffer holds, in milliseconds, or `None` for the device
     /// default (Windows only). Callbacks still come once per device period; a deeper buffer rides

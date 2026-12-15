@@ -196,8 +196,19 @@ impl LooperWindow {
     }
 
     fn settings(&mut self, ui: &mut egui::Ui) {
+        // A backend with no devices to pick (PipeWire): its ports are patched in the graph instead.
+        let pickers = !self.devices.is_empty();
+        if !pickers {
+            ui.label(
+                "There are no devices to pick: audio runs as a PipeWire node with ports in_L, in_R, \
+                 out_L and out_R. Patch them in qpwgraph, Helvum or Carla, or with pw-link.",
+            );
+        }
         egui::Grid::new("settings").num_columns(2).show(ui, |ui| {
             for direction in [Direction::Input, Direction::Output] {
+                if !pickers {
+                    break;
+                }
                 let (label, chosen) = match direction {
                     Direction::Input => ("Input device", &mut self.chosen_input),
                     Direction::Output => ("Output device", &mut self.chosen_output),
@@ -231,7 +242,7 @@ impl LooperWindow {
             let changed = self.chosen_input != self.config.input_device
                 || self.chosen_output != self.config.output_device;
             let apply = egui::Button::new("Use these devices (restarts audio, clears the track)");
-            if ui.add_enabled(changed, apply).clicked() {
+            if pickers && ui.add_enabled(changed, apply).clicked() {
                 self.config.input_device = self.chosen_input.clone();
                 self.config.output_device = self.chosen_output.clone();
                 self.save_config();

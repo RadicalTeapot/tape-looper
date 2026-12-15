@@ -23,18 +23,27 @@
 //!   injectable stalls. Their callbacks run the same per-callback code and two-clock bridge as the
 //!   WASAPI backend, so drift correction, dropout detection and latency measurement can be tested on
 //!   every OS without a virtual cable driver.
-//! - [`WasapiBackend`] (Windows): WASAPI shared mode through `cpal`, with the input and output devices
-//!   chosen by the user. They are separate streams with separate callbacks, joined by the two-clock
-//!   bridge: a lock-free ring plus an always-on sinc resampler whose ratio is steered by how full the
-//!   ring is. That absorbs the drift between the two devices' clocks and any difference in their
-//!   nominal rates. The app's [`Process`] runs on the output device's thread. Dropouts are counted from
-//!   WASAPI's capture discontinuity flag (input) and from gaps in the playback timestamps (output).
-//!   Latency is measured from the callbacks' timestamps plus the time spent in the bridge. Every output
-//!   is also listed as an input, `<name> (loopback)`, which captures what that output plays: a cable-free
-//!   way to run the app's checks on real WASAPI streams ([`StreamInfo::input_is_loopback`]).
-//! - **Linux (POC 1, after Windows):** one duplex PipeWire node built on `pw_filter`, with input and
-//!   output ports processed in the same callback on the graph's clock, so there is no drift to correct.
-//!   Fallback: the JACK API served by pipewire-jack.
+//! - `WasapiBackend` (Windows only): WASAPI shared mode through `cpal`, with the input and output
+//!   devices chosen by the user. They are separate streams with separate callbacks, joined by the
+//!   two-clock bridge: a lock-free ring plus an always-on sinc resampler whose ratio is steered by how
+//!   full the ring is. That absorbs the drift between the two devices' clocks and any difference in
+//!   their nominal rates. The app's [`Process`] runs on the output device's thread. Dropouts are
+//!   counted from WASAPI's capture discontinuity flag (input) and from gaps in the playback timestamps
+//!   (output). Latency is measured from the callbacks' timestamps plus the time spent in the bridge.
+//!   Every output is also listed as an input, `<name> (loopback)`, which captures what that output
+//!   plays: a cable-free way to run the app's checks on real WASAPI streams
+//!   ([`StreamInfo::input_is_loopback`]).
+//! - `PipeWireBackend` (Linux only): the app is one duplex PipeWire node, "Tape Looper", built on
+//!   `pw_filter` through `pipewire-sys` (the only unsafe code in the crate). Its input and output
+//!   ports (`in_L`, `in_R`, `out_L`, `out_R`) are processed in one callback on PipeWire's real-time
+//!   data thread, on the graph's clock, so there is no drift to correct and no bridge. There are no
+//!   devices to pick: the ports are patched in a patchbay or with `pw-link`. The node asks for a
+//!   256-frame quantum and follows the graph's sample rate; the engine is built once the graph first
+//!   runs the node and reports its rate. Latency is what PipeWire reports for whatever is patched to
+//!   the ports. Xruns are counted from missed cycle deadlines and from time the driver reports lost.
+//!
+//! Platform-only types are named without links here, because each OS's documentation leaves the
+//! other's out.
 //!
 //! See `docs/SPEC.md`, "Audio I/O".
 
@@ -43,6 +52,8 @@
 mod bridge;
 mod duplex;
 mod null;
+#[cfg(target_os = "linux")]
+mod pipewire;
 mod process;
 mod sim;
 mod stream;
@@ -51,6 +62,8 @@ mod types;
 mod wasapi;
 
 pub use null::NullBackend;
+#[cfg(target_os = "linux")]
+pub use pipewire::{DEFAULT_NODE_NAME, DEFAULT_QUANTUM, PipeWireBackend};
 pub use process::{MAX_CHANNELS, Process};
 pub use sim::{SimBackend, SimDevice, Stall};
 pub use stream::{Faults, Health, LATE_CALLBACK_US, Latency, RunningStream, StreamState};

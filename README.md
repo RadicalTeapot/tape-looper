@@ -5,12 +5,15 @@ speed, reverse and loop points, mixed on one screen and shaped on its own.
 
 - Spec: [`docs/SPEC.md`](docs/SPEC.md) (copy of the [live spec doc](https://claude.ai/artifact/1eZTanCenHVmkvq3BdsD1F))
 - Notes for coding sessions: [`CLAUDE.md`](CLAUDE.md)
-- Status: POC 1 (audio plumbing) on Windows: one track records, loops and overdubs; hardware checks
-  pending. The Linux PipeWire backend is next.
+- Status: POC 1 (audio plumbing). One track records, loops and overdubs, on Windows (WASAPI) and on
+  Linux (a PipeWire node). Hardware checks pending.
 
 ## Build
 
-Needs Rust (stable, installed through rustup). On Windows, the MSVC build tools are also needed.
+Needs Rust (stable, installed through rustup). On Windows, the MSVC build tools are also needed. On
+Linux, the PipeWire headers and libclang (Fedora: `pipewire-devel clang-devel`; Debian and Ubuntu:
+`libpipewire-0.3-dev libclang-dev`). On an immutable desktop (Silverblue, Kinoite, Bazzite), build in a
+distrobox that has them; the node it runs still joins the desktop's PipeWire graph.
 
 ```
 cargo build
@@ -43,6 +46,14 @@ needs no cable and plays an inaudible click (-54 dBFS). It checks that the overd
 measured round trip puts it, through real WASAPI streams. That round trip runs through the Windows mixer
 rather than the device's converters, so the trim it finds is never saved: calibrating the trim still
 needs a cable from an output to an input.
+
+On Linux there are no devices to pick: the app is one PipeWire node, "Tape Looper", with ports `in_L`,
+`in_R`, `out_L` and `out_R`. Patch them in qpwgraph, Helvum or Carla, or with `pw-link`, for example
+`pw-link "<source node>:capture_FL" "Tape Looper:in_L"` (`pw-link -o` and `pw-link -i` list the ports).
+Unpatched, the node still runs, on PipeWire's dummy driver. It asks for a 256-frame quantum
+(`period_frames` in the config file changes it) and follows the graph's sample rate. The PipeWire
+tests that need a running PipeWire are ignored by default:
+`cargo test -p backend pipewire -- --ignored --test-threads 1` (needs `pw-link`, from `pipewire-utils`).
 
 Settings live in `%LOCALAPPDATA%\Tape Looper\config.json` (Windows) or `~/.config/tape-looper/config.json`
 (Linux): input and output device IDs, sample rate, period, and the latency trim in milliseconds.

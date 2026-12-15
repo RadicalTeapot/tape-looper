@@ -180,13 +180,13 @@ impl Monitor {
     }
 
     /// Sets the time one nominal block lasts, once the block size is known.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
     pub(crate) fn set_budget(&self, budget: Duration) {
         self.budget_us.store(micros(budget), Ordering::Relaxed);
     }
 
     /// Flags a lost device.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
     pub(crate) fn set_device_lost(&self, direction: Direction) {
         let code = match direction {
             Direction::Input => 1,

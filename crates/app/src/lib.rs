@@ -102,8 +102,8 @@ fn load_config(options: &Options) -> (Config, Option<PathBuf>, Option<String>) {
 }
 
 fn backend_for(options: &Options) -> Result<Box<dyn AudioBackend>, String> {
-    if options.backend == BackendChoice::System && !cfg!(windows) {
-        eprintln!("The PipeWire backend is not built yet; running with no audio device.");
+    if options.backend == BackendChoice::System && !cfg!(any(windows, target_os = "linux")) {
+        eprintln!("There is no audio backend for this OS; running with no audio device.");
     }
     open_backend(options.backend).map_err(|e| format!("Could not open the audio system: {e}"))
 }
@@ -147,6 +147,15 @@ fn run_window(options: &Options) -> ExitCode {
 fn list_devices(options: &Options) -> Result<bool, String> {
     let backend = backend_for(options)?;
     let devices = backend.devices().map_err(|e| e.to_string())?;
+    #[cfg(target_os = "linux")]
+    if devices.is_empty() && options.backend == BackendChoice::System {
+        println!(
+            "On Linux there are no devices to pick: the app is one PipeWire node, \"{}\", with ports \
+             in_L, in_R, out_L and out_R. Patch them in qpwgraph, Helvum or Carla, or with pw-link.",
+            backend::DEFAULT_NODE_NAME
+        );
+        return Ok(true);
+    }
     for direction in [Direction::Input, Direction::Output] {
         println!("{direction:?} devices:");
         for device in devices.iter().filter(|d| d.direction == direction) {

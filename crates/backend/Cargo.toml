@@ -19,3 +19,10 @@ assert_no_alloc = "1.1"
 # `realtime`: cpal registers its WASAPI threads with MMCSS (task "Audio"; if that fails, time-critical
 # thread priority) so other load cannot delay them. Pulls in `audio_thread_priority`.
 cpal = { version = "0.18.2", features = ["realtime"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The node is built on `pw_filter`, which the safe `pipewire` crate does not wrap yet, so the backend
+# calls the C API directly (one small unsafe module, `src/pipewire/filter.rs`). Building needs the
+# PipeWire headers (`pipewire-devel`) and libclang (`clang-devel`).
+pipewire-sys = "0.10.1"
+libspa-sys = "0.10.1"

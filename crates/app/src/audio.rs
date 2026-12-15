@@ -34,8 +34,8 @@ pub enum BackendChoice {
     },
 }
 
-/// Opens the chosen backend. [`BackendChoice::System`] is WASAPI on Windows; Linux gets the
-/// [`NullBackend`] until the PipeWire backend lands.
+/// Opens the chosen backend. [`BackendChoice::System`] is WASAPI on Windows and a PipeWire node on
+/// Linux; other systems get the [`NullBackend`].
 pub fn open_backend(choice: BackendChoice) -> Result<Box<dyn AudioBackend>, BackendError> {
     match choice {
         BackendChoice::System => {}
@@ -56,7 +56,11 @@ pub fn open_backend(choice: BackendChoice) -> Result<Box<dyn AudioBackend>, Back
     {
         Ok(Box::new(backend::WasapiBackend::new()?))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        Ok(Box::new(backend::PipeWireBackend::new()))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         Ok(Box::new(NullBackend::new()))
     }
