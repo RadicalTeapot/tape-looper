@@ -19,11 +19,18 @@
 //! exact to the frame. A virtual cable (such as VB-Audio's) works as well as a real one, and `--sim`
 //! runs it on the backend's simulated devices and cable, with no hardware at all.
 //!
-//! On Windows the input can also be a loopback capture of the output (`--input loopback:<output ID>`,
-//! listed by `tape-looper devices`): no cable at all, through real WASAPI streams. The click then
-//! plays at -54 dBFS, which is inaudible on the speakers and comes back exactly, since loopback is
-//! digital. The landing error is still a real check, but the round trip runs through the Windows
-//! mixer instead of the device's converters, so the suggested trim is not saved.
+//! Two cable-free paths run the same test on the real audio system:
+//!
+//! - On Windows the input can be a loopback capture of the output (`--input loopback:<output ID>`,
+//!   listed by `tape-looper devices`), through real WASAPI streams. The round trip runs through the
+//!   Windows mixer.
+//! - On Linux, `--wire` links the PipeWire node's outputs to its own inputs: a cable inside the graph.
+//!   The round trip is exactly one graph cycle, which no port reports as latency.
+//!
+//! Either way the click plays at -54 dBFS, which is inaudible on speakers and comes back exactly,
+//! since the path is digital. The round trip does not pass the device's converters, so the overdub is
+//! checked against the measured round trip (the engine placed it exactly one offset back), and the
+//! suggested trim is not saved.
 //!
 //! The suggested trim makes the offset equal the measured round trip; `--save` writes it to the config
 //! file. Run the test again to see it pass.
@@ -35,7 +42,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use backend::{AudioBackend, BackendError, Latency, Process};
+use backend::{AudioBackend, BackendError, Connect, Latency, Process};
 use engine::{Command, ParamId, TrackState, TrackStatus};
 use rtrb::{Consumer, Producer, RingBuffer};
 
@@ -45,10 +52,10 @@ use crate::readout;
 
 /// The click's level, as played into the output.
 const CLICK: f32 = 0.5;
-/// The click's level when the input is a loopback capture of the output (-54 dBFS): inaudible. Loopback
-/// is otherwise digital silence, so it is detected down to an eighth of this (-72 dBFS): the bridge's
-/// resampler and any Windows audio effects on the output smear a one-sample click, and it came back
-/// at about a third of its level on a laptop's speakers.
+/// The click's level when the input is a copy of the output made inside the audio system (-54 dBFS):
+/// inaudible. That path is otherwise digital silence, so the click is detected down to an eighth of
+/// this (-72 dBFS): on Windows the bridge's resampler and any audio effects on the output smear a
+/// one-sample click, and it came back at about a third of its level on a laptop's speakers.
 const QUIET_CLICK: f32 = 0.002;
 /// Frames the capture ring holds: over a second even at 192 kHz.
 const CAPTURE_FRAMES: usize = 1 << 18;
@@ -64,15 +71,20 @@ pub struct LoopbackOptions {
     pub loop_seconds: f32,
     /// The quietest returning click that counts, as a linear peak (0.01 is -40 dBFS).
     pub threshold: f32,
+    /// Ask the backend to link the outputs to the inputs itself ([`Connect::OwnOutputs`]: on Linux, a
+    /// cable inside the PipeWire graph). Backends that open devices ignore it.
+    pub wire: bool,
 }
 
 impl Default for LoopbackOptions {
-    /// Settles for 1.5 s, records a 2-second loop, and accepts a click down to -40 dBFS.
+    /// Settles for 1.5 s, records a 2-second loop, accepts a click down to -40 dBFS, and expects a
+    /// cable.
     fn default() -> Self {
         Self {
             settle: Duration::from_millis(1500),
             loop_seconds: 2.0,
             threshold: 0.01,
+            wire: false,
         }
     }
 }
@@ -94,8 +106,9 @@ pub struct LoopbackReport {
     pub landing_error_frames: i64,
     /// The level the click came back at, as a linear peak.
     pub returned_peak: f32,
-    /// Whether the input was a loopback capture of the output: then the round trip and suggested trim
-    /// do not apply to recording.
+    /// Whether the input was a copy of the output made inside the audio system (Windows loopback
+    /// capture, or a PipeWire node wired to itself): then the round trip and suggested trim do not
+    /// apply to recording.
     pub loopback_input: bool,
 }
 
@@ -119,7 +132,7 @@ impl LoopbackReport {
         (self.landing_error_frames - predicted) as f64 * 1e3 / f64::from(self.sample_rate)
     }
 
-    /// Whether the overdub landed within 1 ms of the original. Through loopback capture, where no trim
+    /// Whether the overdub landed within 1 ms of the original. Through a loopback input, where no trim
     /// can line it up for recording, whether it landed within 1 ms of where the measured round trip
     /// puts it ([`residual_ms`](Self::residual_ms)).
     pub fn passed(&self) -> bool {
@@ -158,14 +171,14 @@ impl fmt::Display for LoopbackReport {
         if self.loopback_input {
             writeln!(
                 f,
-                "The input is a loopback capture of the output, so this checks that the overdub \
-                 landed where the measured round trip puts it: {:.2} ms off.",
+                "The input is a copy of the output made inside the audio system, so this checks \
+                 that the overdub landed where the measured round trip puts it: {:.2} ms off.",
                 self.residual_ms()
             )?;
             writeln!(
                 f,
-                "A trim of {:+.1} ms would line it up on this path, but the path runs through the \
-                 Windows mixer, not the device's converters, so it is not saved.",
+                "A trim of {:+.1} ms would line it up on this path, but the path does not pass the \
+                 device's converters, so it is not saved.",
                 self.suggested_trim_ms()
             )?;
         } else {
@@ -210,7 +223,16 @@ pub fn run(
     mut progress: impl FnMut(&str),
 ) -> Result<LoopbackReport, LoopbackError> {
     let (tap, capture, click) = tap();
-    let audio = Audio::start(backend, config, Some(Box::new(tap)))?;
+    let mut stream_config = config.stream_config();
+    if options.wire {
+        stream_config.connect = Connect::OwnOutputs;
+    }
+    let audio = Audio::start_stream(
+        backend,
+        stream_config,
+        config.latency_trim_ms,
+        Some(Box::new(tap)),
+    )?;
     let rate = audio.info().sample_rate;
     let loopback_input = audio.info().input_is_loopback;
     let (level, threshold) = if loopback_input {
@@ -665,6 +687,42 @@ mod tests {
         println!("{report}");
         assert!(report.loopback_input);
         assert!(report.passed(), "{report}");
+    }
+
+    /// The whole test on the machine's PipeWire with no cable: the node's outputs are linked to its own
+    /// inputs, so the click comes back exactly one graph cycle (256 frames) later, which no port
+    /// reports. With a trim of one cycle, the overdub must land exactly on the original; with none,
+    /// exactly one cycle late, which is where the measured round trip puts it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "uses the machine's PipeWire (links the test node to itself only; plays nothing)"]
+    fn passes_over_a_wire_inside_pipewire() {
+        let backend = backend::PipeWireBackend::new().with_node_name("Tape Looper test loopback");
+        let options = LoopbackOptions {
+            wire: true,
+            ..LoopbackOptions::default()
+        };
+        let one_cycle_ms = 256.0 * 1e3 / 48_000.0;
+        for trim_ms in [0.0, one_cycle_ms] {
+            let config = Config {
+                period_frames: Some(256),
+                latency_trim_ms: trim_ms,
+                ..Config::default()
+            };
+            let report = run(&backend, &config, &options, |line| println!("{line}")).unwrap();
+            println!("{report}");
+            assert!(report.loopback_input);
+            assert!(report.passed(), "{report}");
+            assert_eq!(
+                report.round_trip_frames, 256,
+                "one graph cycle at 48 kHz: {report}"
+            );
+            assert_eq!(
+                report.landing_error_frames,
+                256 - i64::from(report.offset_frames),
+                "{report}"
+            );
+        }
     }
 
     #[test]

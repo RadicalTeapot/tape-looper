@@ -208,3 +208,157 @@ fn patched_to_the_default_devices_it_reports_their_latency() {
     assert!(patched.input_frames > 0, "capture latency reported");
     assert!(patched.output_frames > 0, "playback latency reported");
 }
+
+/// Every link in the graph, as (`output node:port`, `input node:port`), from `pw-link -lo`.
+fn links() -> Vec<(String, String)> {
+    let output = Command::new("pw-link")
+        .arg("-lo")
+        .output()
+        .expect("pw-link runs");
+    let mut links = Vec::new();
+    let mut from = String::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if let Some(to) = line.trim().strip_prefix("|->") {
+            links.push((from.clone(), to.trim().to_owned()));
+        } else if !line.starts_with(' ') {
+            from = line.trim().to_owned();
+        }
+    }
+    links
+}
+
+/// The links that touch the node called `name`.
+fn links_of(name: &str) -> Vec<(String, String)> {
+    let prefix = format!("{name}:");
+    links()
+        .into_iter()
+        .filter(|(from, to)| from.starts_with(&prefix) || to.starts_with(&prefix))
+        .collect()
+}
+
+/// `Connect::DefaultDevices`: by the time the stream has started, the node takes its inputs from the
+/// default source and plays into the default sink, left with left, and reports their latency. The
+/// links go with the stream.
+#[test]
+#[ignore = "uses the machine's PipeWire and its default devices (plays silence)"]
+fn connected_to_the_default_devices_at_start() {
+    let name = "Tape Looper test connect";
+    let seen = Arc::new(Seen::default());
+    let config = StreamConfig {
+        connect: Connect::DefaultDevices,
+        ..StreamConfig::default()
+    };
+    let stream = start(name, &config, counting(&seen, None));
+    let info = stream.info().clone();
+    println!("{}\n{}", info.input_device, info.output_device);
+    let made = links_of(name);
+    println!("{made:#?}");
+    let (source, sink) = (
+        default_node("default.audio.source"),
+        default_node("default.audio.sink"),
+    );
+    for port in ["in_L", "in_R"] {
+        assert!(
+            made.iter()
+                .any(|(from, to)| from.starts_with(&format!("{source}:"))
+                    && to == &format!("{name}:{port}")),
+            "{port} takes the default source {source}"
+        );
+    }
+    for (port, theirs) in [("out_L", "FL"), ("out_R", "FR")] {
+        assert!(
+            made.iter()
+                .any(|(from, to)| from == &format!("{name}:{port}")
+                    && to.starts_with(&format!("{sink}:"))
+                    && to.ends_with(theirs)),
+            "{port} plays into the default sink {sink}'s {theirs}"
+        );
+    }
+    assert!(
+        info.input_device.contains("inputs from"),
+        "{}",
+        info.input_device
+    );
+    assert!(
+        info.output_device.contains("outputs to"),
+        "{}",
+        info.output_device
+    );
+    assert!(!info.input_is_loopback);
+
+    thread::sleep(Duration::from_millis(500));
+    let latency = stream.latency();
+    println!("{latency:?}");
+    assert!(
+        latency.input_frames > 0 && latency.output_frames > 0,
+        "{latency:?}"
+    );
+
+    drop(stream);
+    thread::sleep(Duration::from_millis(200));
+    assert!(links_of(name).is_empty(), "the links went with the stream");
+}
+
+/// `Connect::OwnOutputs`: each output feeds the input of the same channel, and what the node plays
+/// comes back exactly, one graph cycle later.
+#[test]
+#[ignore = "uses the machine's PipeWire"]
+fn wired_to_itself_it_hears_its_output_one_cycle_later() {
+    let name = "Tape Looper test wire";
+    let config = StreamConfig {
+        connect: Connect::OwnOutputs,
+        period_frames: Some(256),
+        ..StreamConfig::default()
+    };
+    // Plays a counter that wraps every `WRAP` frames on the left and its negative on the right, and
+    // records the first frame of each input block whose left and right are such a pair (the wire
+    // does not swap channels).
+    const WRAP: u64 = 900;
+    let heard = Arc::new(AtomicU64::new(0));
+    let played = Arc::new(AtomicU64::new(0));
+    let build: BuildProcess<'_> = {
+        let (heard, played) = (Arc::clone(&heard), Arc::clone(&played));
+        Box::new(move |_: &StreamInfo| {
+            let mut frame = 0u64;
+            Box::new(move |ins: &[&[f32]], outs: &mut [&mut [f32]]| {
+                let (left, right) = (ins[0][0], ins[1][0]);
+                if left > 0.0 && right == -left {
+                    heard.store((left * 1e3).round() as u64, Ordering::Relaxed);
+                    played.store(frame, Ordering::Relaxed);
+                }
+                for n in 0..outs[0].len() {
+                    // 0.001 to 0.9: never silence, never clipped.
+                    let value = ((frame + n as u64) % WRAP + 1) as f32 * 1e-3;
+                    outs[0][n] = value;
+                    outs[1][n] = -value;
+                }
+                frame += outs[0].len() as u64;
+            }) as Box<dyn Process>
+        })
+    };
+    let stream = start(name, &config, build);
+    let info = stream.info().clone();
+    assert!(info.input_is_loopback);
+    assert!(info.input_device.contains("wired"), "{}", info.input_device);
+    let made = links_of(name);
+    assert!(
+        made.contains(&(format!("{name}:out_L"), format!("{name}:in_L"))),
+        "{made:?}"
+    );
+    assert!(
+        made.contains(&(format!("{name}:out_R"), format!("{name}:in_R"))),
+        "{made:?}"
+    );
+
+    thread::sleep(Duration::from_millis(100));
+    // The value heard at the start of block `played` was written at frame `heard - 1` (modulo WRAP).
+    let (heard, played) = (
+        heard.load(Ordering::Relaxed),
+        played.load(Ordering::Relaxed),
+    );
+    assert!(heard > 0, "the wire carried the output back");
+    let delay = (played + WRAP - (heard - 1)) % WRAP;
+    println!("heard at frame {played} what was played {delay} frames earlier");
+    assert_eq!(delay, 256, "one 256-frame cycle later");
+    drop(stream);
+}

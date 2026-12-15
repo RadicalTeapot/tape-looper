@@ -12,6 +12,7 @@
 //!   "sample_rate": null,
 //!   "period_frames": null,
 //!   "output_buffer_ms": null,
+//!   "auto_connect": false,
 //!   "latency_trim_ms": 1.5
 //! }
 //! ```
@@ -22,7 +23,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use backend::{DeviceChoice, DeviceId, StreamConfig};
+use backend::{Connect, DeviceChoice, DeviceId, StreamConfig};
 use serde::{Deserialize, Serialize};
 
 /// What the app remembers between runs.
@@ -44,6 +45,9 @@ pub struct Config {
     /// out late callbacks (a dropout otherwise) and adds as much output latency. A value that is not
     /// a positive number counts as `None`.
     pub output_buffer_ms: Option<f32>,
+    /// Linux only: link the PipeWire node's inputs to the default source and its outputs to the
+    /// default sink when audio starts. Off, the ports are left for the user to patch.
+    pub auto_connect: bool,
     /// Added to the latency the backend reports, in milliseconds, before it is used to place overdubs.
     /// Positive if overdubs land late, negative if they land early. `tape-looper loopback-test`
     /// measures it.
@@ -92,7 +96,8 @@ impl Config {
         fs::rename(&temporary, path).map_err(io_error)
     }
 
-    /// The stream to ask the backend for: stereo in and out on the chosen devices.
+    /// The stream to ask the backend for: stereo in and out on the chosen devices (on Linux, linked to
+    /// the default devices if `auto_connect` is on).
     pub fn stream_config(&self) -> StreamConfig {
         let choice = |id: &Option<String>| match id {
             Some(id) => DeviceChoice::Id(DeviceId::new(id.clone())),
@@ -107,6 +112,11 @@ impl Config {
                 .output_buffer_ms
                 .filter(|ms| *ms > 0.0)
                 .and_then(|ms| Duration::try_from_secs_f64(f64::from(ms) / 1e3).ok()),
+            connect: if self.auto_connect {
+                Connect::DefaultDevices
+            } else {
+                Connect::Nothing
+            },
             ..StreamConfig::default()
         }
     }
@@ -160,6 +170,7 @@ mod tests {
             sample_rate: Some(44_100),
             period_frames: Some(256),
             output_buffer_ms: Some(30.0),
+            auto_connect: true,
             latency_trim_ms: -2.5,
         };
         config.save(&path).unwrap();
@@ -212,6 +223,16 @@ mod tests {
             (None, Some(128))
         );
         assert_eq!(stream.output_buffer, None, "the device default");
+        assert_eq!(stream.connect, Connect::Nothing, "patched by hand");
+    }
+
+    #[test]
+    fn auto_connect_links_the_default_devices() {
+        let config = Config {
+            auto_connect: true,
+            ..Config::default()
+        };
+        assert_eq!(config.stream_config().connect, Connect::DefaultDevices);
     }
 
     #[test]

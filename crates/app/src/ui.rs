@@ -203,6 +203,14 @@ impl LooperWindow {
                 "There are no devices to pick: audio runs as a PipeWire node with ports in_L, in_R, \
                  out_L and out_R. Patch them in qpwgraph, Helvum or Carla, or with pw-link.",
             );
+            let connect = egui::Checkbox::new(
+                &mut self.config.auto_connect,
+                "Connect to the default input and output at start (restarts audio, clears the track)",
+            );
+            if ui.add(connect).changed() {
+                self.save_config();
+                self.restart_audio();
+            }
         }
         egui::Grid::new("settings").num_columns(2).show(ui, |ui| {
             for direction in [Direction::Input, Direction::Output] {

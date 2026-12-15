@@ -91,7 +91,23 @@ impl Audio {
         config: &Config,
         after_engine: Option<Box<dyn Process>>,
     ) -> Result<Audio, BackendError> {
-        let mut stream_config = config.stream_config();
+        Self::start_stream(
+            backend,
+            config.stream_config(),
+            config.latency_trim_ms,
+            after_engine,
+        )
+    }
+
+    /// Like [`start`](Self::start), but asks the backend for `stream_config` (a device it does not list
+    /// still falls back to the default), with `trim_ms` as the latency trim. `loopback-test --wire`
+    /// uses it to ask for a PipeWire node wired to itself.
+    pub fn start_stream(
+        backend: &dyn AudioBackend,
+        mut stream_config: StreamConfig,
+        trim_ms: f32,
+        after_engine: Option<Box<dyn Process>>,
+    ) -> Result<Audio, BackendError> {
         let mut notes = Vec::new();
         let devices = backend.devices()?;
         fall_back_if_missing(&mut stream_config, &devices, &mut notes);
@@ -118,7 +134,7 @@ impl Audio {
             stream,
             remote,
             offset: LatencyOffset::new(),
-            trim_ms: config.latency_trim_ms,
+            trim_ms,
             notes,
         };
         audio.update_latency_offset(TrackState::Empty);

@@ -9,7 +9,10 @@
 //!   ports, and count faults and latency from the graph's clock. It uses no PipeWire types, so its tests
 //!   run without PipeWire.
 //! - [`filter`] is the only unsafe code: it creates the node and its ports over `pipewire-sys`, runs
-//!   PipeWire's thread loop, and calls [`Cycle::run`] from the node's process callback.
+//!   PipeWire's thread loop, and calls [`Cycle::run`] from the node's process callback. When
+//!   [`StreamConfig::connect`] asks for it, it also links the node's ports at start.
+//! - [`links`] decides which links to make from a snapshot of the graph, without PipeWire, so its
+//!   tests run anywhere.
 //!
 //! # Starting
 //!
@@ -17,8 +20,13 @@
 //! to be built at that rate before audio starts. So the node first plays silence. Once the first cycle
 //! has published the rate, [`AudioBackend::start`] calls the app's `build` closure on the calling
 //! thread, then hands the [`Process`] to the audio thread through a one-slot lock-free ring.
+//!
+//! When the node links its own ports ([`Connect::DefaultDevices`] or [`Connect::OwnOutputs`]), `start`
+//! also waits for the links to be made, so the stream's description names what the node is linked to
+//! and PipeWire is already reporting the linked devices' latency.
 
 mod filter;
+mod links;
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -31,8 +39,8 @@ use rtrb::{Consumer, RingBuffer};
 use crate::process::{Planar, call_process};
 use crate::stream::Monitor;
 use crate::{
-    AudioBackend, BackendError, BuildProcess, DeviceInfo, Direction, Latency, MAX_CHANNELS,
-    Process, RunningStream, StreamConfig, StreamInfo, check_channels,
+    AudioBackend, BackendError, BuildProcess, Connect, DeviceInfo, Direction, Latency,
+    MAX_CHANNELS, Process, RunningStream, StreamConfig, StreamInfo, check_channels,
 };
 
 /// The node's name in the PipeWire graph when none is given, as patchbays (qpwgraph, Helvum, Carla)
@@ -47,7 +55,7 @@ pub const DEFAULT_QUANTUM: u32 = 256;
 const MAX_QUANTUM: u32 = 8192;
 
 /// How long [`PipeWireBackend::start`](AudioBackend::start) waits for PipeWire to run the node for the
-/// first time.
+/// first time, and then for the links it asked for.
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The clock flag PipeWire sets before calling a node whose previous cycle missed its deadline
@@ -58,9 +66,14 @@ const CLOCK_FLAG_XRUN_RECOVER: u32 = 1 << 1;
 ///
 /// The node shows up in qpwgraph, Helvum or Carla under its name (default [`DEFAULT_NODE_NAME`]), with
 /// input ports `in_L`, `in_R` and output ports `out_L`, `out_R` for a stereo stream (`in_1` ... and
-/// `out_1` ... for other channel counts). It connects to nothing by itself: patch its ports in a
+/// `out_1` ... for other channel counts). By default it connects to nothing: patch its ports in a
 /// patchbay or with `pw-link`. Unpatched, PipeWire still runs it, on the graph's dummy driver, so
 /// audio (and the engine) runs either way.
+/// - [`StreamConfig::connect`] makes the node link its own ports at start: to the default source and
+///   sink ([`Connect::DefaultDevices`]), or outputs to inputs ([`Connect::OwnOutputs`]). The links
+///   belong to the app and go away with the stream; they are made once, so they do not follow a
+///   default device that changes later. [`StreamInfo::input_device`] and
+///   [`StreamInfo::output_device`] say what each side was linked to, or why it was not.
 ///
 /// - There are no devices to pick: [`devices`](AudioBackend::devices) is empty, and the device choices
 ///   in [`StreamConfig`] are ignored.
@@ -152,6 +165,7 @@ impl AudioBackend for PipeWireBackend {
                 outputs: port_names("out", config.output_channels),
                 latency: format!("{quantum}/{expected_rate}"),
                 rate: config.sample_rate,
+                connect: config.connect,
             },
             cycle,
             Arc::clone(&shared),
@@ -168,15 +182,19 @@ impl AudioBackend for PipeWireBackend {
             )));
         }
         monitor.set_budget(block_duration(quantum, rate));
+        let (input_device, output_device) = match config.connect {
+            Connect::Nothing => links::unlinked(&self.node_name),
+            _ => wait_for_links(&shared)?,
+        };
 
         let info = StreamInfo {
             sample_rate: rate,
             max_block_frames: quantum as usize,
             input_channels: config.input_channels,
             output_channels: config.output_channels,
-            input_device: format!("PipeWire node \"{}\" (input ports)", self.node_name),
-            output_device: format!("PipeWire node \"{}\" (output ports)", self.node_name),
-            input_is_loopback: false,
+            input_device,
+            output_device,
+            input_is_loopback: config.connect == Connect::OwnOutputs,
         };
         let mut handoff = handoff;
         if handoff.push(build(&info)).is_err() {
@@ -200,6 +218,27 @@ fn wait_for_first_cycle(shared: &Shared) -> Result<u32, BackendError> {
         if Instant::now() > deadline {
             return Err(BackendError::Device(format!(
                 "PipeWire did not run the node within {} s",
+                START_TIMEOUT.as_secs()
+            )));
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Waits until the node has made the links it was asked for, and returns how to describe its input and
+/// output side.
+fn wait_for_links(shared: &Shared) -> Result<(String, String), BackendError> {
+    let deadline = Instant::now() + START_TIMEOUT;
+    loop {
+        if let Some(failure) = shared.failure() {
+            return Err(BackendError::Device(failure));
+        }
+        if let Some(outcome) = shared.links() {
+            return outcome.map_err(BackendError::Device);
+        }
+        if Instant::now() > deadline {
+            return Err(BackendError::Device(format!(
+                "PipeWire did not link the node within {} s",
                 START_TIMEOUT.as_secs()
             )));
         }
@@ -291,6 +330,9 @@ pub(crate) struct Shared {
     port_latencies: Mutex<(Vec<PortLatency>, Vec<PortLatency>)>,
     /// Why the node failed, once it has.
     failure: Mutex<Option<String>>,
+    /// Once the links asked for at start are made: how to describe the input and output side, or
+    /// why linking failed.
+    links: Mutex<Option<Result<(String, String), String>>>,
 }
 
 impl Shared {
@@ -304,6 +346,7 @@ impl Shared {
                 vec![PortLatency::default(); outputs],
             )),
             failure: Mutex::new(None),
+            links: Mutex::new(None),
         }
     }
 
@@ -342,6 +385,15 @@ impl Shared {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Records how linking at start went (main-loop thread).
+    pub(crate) fn set_links(&self, outcome: Result<(String, String), String>) {
+        *self.links.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+    }
+
+    fn links(&self) -> Option<Result<(String, String), String>> {
+        self.links.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Whether the node has run at least once.

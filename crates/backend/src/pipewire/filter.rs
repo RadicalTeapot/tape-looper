@@ -14,18 +14,30 @@
 //!   [`Shared`], whose mutexes the audio thread never takes.
 //! - [`Node::start`] and `Drop` run on the app's thread, and call into PipeWire only before the
 //!   thread loop starts or while holding its lock.
+//!
+//! # Linking at start
+//!
+//! For [`Connect::DefaultDevices`] and [`Connect::OwnOutputs`] the node also links its own ports, on
+//! the thread loop's thread. A registry listener collects the graph's nodes and ports into a
+//! [`Graph`](super::links::Graph), and the `default` metadata names the default source and sink. Once
+//! the node is up, two round trips to the server (`sync`, then `done`) make sure the snapshot holds
+//! the node's own ports and the defaults; [`links::plan`](super::links::plan) then picks the links,
+//! which are created through PipeWire's `link-factory`. They belong to this client, so PipeWire removes
+//! them when the node goes. A third round trip collects any error, and the outcome goes to
+//! [`Shared::set_links`].
 
-use std::cell::UnsafeCell;
-use std::ffi::{CStr, CString, c_char, c_void};
+use std::cell::{RefCell, UnsafeCell};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr;
 use std::sync::{Arc, Once};
 
 use libspa_sys as spa;
 use pipewire_sys as pw;
 
+use super::links::{self, Graph, GraphNode, GraphPort};
 use super::{Clock, Cycle, MAX_PORTS, PortLatency, Shared};
 use crate::stream::Monitor;
-use crate::{BackendError, Direction};
+use crate::{BackendError, Connect, Direction};
 
 /// What the node looks like in the graph.
 pub(super) struct NodeSpec<'a> {
@@ -39,6 +51,8 @@ pub(super) struct NodeSpec<'a> {
     pub(super) latency: String,
     /// `node.rate`: the rate to ask the graph for, if any.
     pub(super) rate: Option<u32>,
+    /// What to link the ports to once the node is up.
+    pub(super) connect: Connect,
 }
 
 /// Everything the callbacks reach through their `data` pointer.
@@ -53,6 +67,46 @@ struct Callbacks {
     /// Port handles from `pw_filter_add_port`, in channel order. Fixed before the node connects.
     inputs: Vec<*mut c_void>,
     outputs: Vec<*mut c_void>,
+    /// Linking at start, if asked for. Only the thread loop's thread touches it.
+    linker: Option<RefCell<Linker>>,
+}
+
+/// Where linking at start has got to. See the [module docs](self).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    /// Waiting for the node to be up (paused or streaming).
+    WaitingForNode,
+    /// Waiting for the first round trip, after which every global the server had is known and the
+    /// `default` metadata is bound.
+    FirstSync(c_int),
+    /// Waiting for the second round trip, after which the metadata's values are known too.
+    SecondSync(c_int),
+    /// Links requested; waiting for the round trip after which any error about them has arrived.
+    Linking(c_int),
+    Done,
+}
+
+/// The state of linking at start, on the thread loop's thread.
+struct Linker {
+    connect: Connect,
+    node_name: String,
+    input_names: Vec<String>,
+    output_names: Vec<String>,
+    stage: Stage,
+    graph: Graph,
+    core: *mut pw::pw_core,
+    registry: *mut pw::pw_registry,
+    /// The bound `default` metadata, once the registry announced it.
+    metadata: *mut c_void,
+    /// PipeWire keeps pointers to these hooks until the proxies they listen on are destroyed, which
+    /// happens when the filter is destroyed, before the `Linker` is freed. Boxed so they never move.
+    core_hook: Box<spa::spa_hook>,
+    registry_hook: Box<spa::spa_hook>,
+    metadata_hook: Box<spa::spa_hook>,
+    /// The descriptions [`links::plan`] gave, sent on once the links are made.
+    descriptions: (String, String),
+    /// Errors the server reported while the links were being made.
+    errors: Vec<String>,
 }
 
 /// A running filter node. Dropping it removes the node and stops PipeWire's threads.
@@ -95,6 +149,25 @@ impl Node {
             filter: ptr::null_mut(),
             inputs: Vec::with_capacity(spec.inputs.len()),
             outputs: Vec::with_capacity(spec.outputs.len()),
+            linker: (spec.connect != Connect::Nothing).then(|| {
+                RefCell::new(Linker {
+                    connect: spec.connect,
+                    node_name: spec.name.to_owned(),
+                    input_names: spec.inputs.clone(),
+                    output_names: spec.outputs.clone(),
+                    stage: Stage::WaitingForNode,
+                    graph: Graph::default(),
+                    core: ptr::null_mut(),
+                    registry: ptr::null_mut(),
+                    metadata: ptr::null_mut(),
+                    // SAFETY: a hook is plain data, and PipeWire initialises it when it is added.
+                    core_hook: Box::new(unsafe { std::mem::zeroed() }),
+                    registry_hook: Box::new(unsafe { std::mem::zeroed() }),
+                    metadata_hook: Box::new(unsafe { std::mem::zeroed() }),
+                    descriptions: Default::default(),
+                    errors: Vec::new(),
+                })
+            }),
         }));
         // From here on, dropping `node` frees whatever has been created so far.
         let mut node = Node {
@@ -182,6 +255,9 @@ impl Node {
             ) < 0
             {
                 return Err(os_error("could not connect the node to the graph"));
+            }
+            if let Some(linker) = &(*callbacks).linker {
+                listen_to_the_graph(&mut linker.borrow_mut(), node.filter, callbacks.cast())?;
             }
             if pw::pw_thread_loop_start(node.thread_loop) < 0 {
                 return Err(os_error("could not start PipeWire's thread loop"));
@@ -276,6 +352,14 @@ unsafe extern "C" fn on_state_changed(
     unsafe {
         let callbacks = &*data.cast::<Callbacks>();
         let shared = &callbacks.shared;
+        let up = state == pw::pw_filter_state_PW_FILTER_STATE_PAUSED
+            || state == pw::pw_filter_state_PW_FILTER_STATE_STREAMING;
+        if up && let Some(linker) = &callbacks.linker {
+            let mut linker = linker.borrow_mut();
+            if linker.stage == Stage::WaitingForNode {
+                linker.stage = Stage::FirstSync(sync(linker.core));
+            }
+        }
         let failed = state == pw::pw_filter_state_PW_FILTER_STATE_ERROR
             || state == pw::pw_filter_state_PW_FILTER_STATE_UNCONNECTED;
         if failed && shared.has_run() {
@@ -377,6 +461,342 @@ unsafe extern "C" fn on_param_changed(
         for &other in others {
             pw::pw_filter_update_params(callbacks.filter, other, params.as_mut_ptr(), 1);
         }
+    }
+}
+
+/// Starts listening to the core (for round trips and errors) and the registry (for the graph), before
+/// the thread loop starts.
+///
+/// # Safety
+///
+/// `filter` is connected, the thread loop is not running yet, and `data` is the node's `Callbacks`,
+/// which outlive the filter.
+unsafe fn listen_to_the_graph(
+    linker: &mut Linker,
+    filter: *mut pw::pw_filter,
+    data: *mut c_void,
+) -> Result<(), BackendError> {
+    static CORE_EVENTS: pw::pw_core_events = pw::pw_core_events {
+        version: pw::PW_VERSION_CORE_EVENTS,
+        info: None,
+        done: Some(on_core_done),
+        ping: None,
+        error: Some(on_core_error),
+        remove_id: None,
+        bound_id: None,
+        add_mem: None,
+        remove_mem: None,
+        bound_props: None,
+    };
+    static REGISTRY_EVENTS: pw::pw_registry_events = pw::pw_registry_events {
+        version: pw::PW_VERSION_REGISTRY_EVENTS,
+        global: Some(on_global),
+        global_remove: Some(on_global_remove),
+    };
+    // SAFETY: the core and registry are PipeWire interfaces whose method tables have these types; the
+    // hooks and event tables outlive them (see `Linker`).
+    unsafe {
+        linker.core = pw::pw_filter_get_core(filter);
+        if linker.core.is_null() {
+            return Err(BackendError::Device(
+                "the PipeWire node has no connection to link with".to_owned(),
+            ));
+        }
+        let (core, object) = methods::<pw::pw_core_methods>(linker.core.cast());
+        if let Some(add_listener) = core.add_listener {
+            add_listener(object, &mut *linker.core_hook, &CORE_EVENTS, data);
+        }
+        linker.registry = match core.get_registry {
+            Some(get_registry) => get_registry(object, pw::PW_VERSION_REGISTRY, 0),
+            None => ptr::null_mut(),
+        };
+        if linker.registry.is_null() {
+            return Err(os_error("could not read PipeWire's registry"));
+        }
+        let (registry, object) = methods::<pw::pw_registry_methods>(linker.registry.cast());
+        if let Some(add_listener) = registry.add_listener {
+            add_listener(object, &mut *linker.registry_hook, &REGISTRY_EVENTS, data);
+        }
+    }
+    Ok(())
+}
+
+/// The method table and object of a PipeWire interface (what the C headers' `spa_api_method_*` macros
+/// call through).
+///
+/// # Safety
+///
+/// `interface` is a live PipeWire proxy whose methods are an `M`.
+unsafe fn methods<'a, M>(interface: *mut c_void) -> (&'a M, *mut c_void) {
+    // SAFETY: every PipeWire proxy starts with its `spa_interface`, as the caller promises.
+    unsafe {
+        let interface = &*interface.cast::<spa::spa_interface>();
+        (&*interface.cb.funcs.cast::<M>(), interface.cb.data)
+    }
+}
+
+/// Asks the server for a round trip; [`on_core_done`] gets the returned sequence number back.
+///
+/// # Safety
+///
+/// `core` is the live core, on the thread loop's thread.
+unsafe fn sync(core: *mut pw::pw_core) -> c_int {
+    // SAFETY: as the caller promises.
+    unsafe {
+        let (methods, object) = methods::<pw::pw_core_methods>(core.cast());
+        methods
+            .sync
+            .map_or(-1, |sync| sync(object, pw::PW_ID_CORE, 0))
+    }
+}
+
+/// The registry announced a global object: keep the nodes and ports, and bind the `default` metadata.
+unsafe extern "C" fn on_global(
+    data: *mut c_void,
+    id: u32,
+    _permissions: u32,
+    kind: *const c_char,
+    _version: u32,
+    props: *const spa::spa_dict,
+) {
+    static METADATA_EVENTS: pw::pw_metadata_events = pw::pw_metadata_events {
+        version: pw::PW_VERSION_METADATA_EVENTS,
+        property: Some(on_metadata_property),
+    };
+    // SAFETY: `data` is this node's `Callbacks`, and this thread is the only one using its linker.
+    // `kind` and `props` are valid for this call.
+    unsafe {
+        let Some(linker) = &(*data.cast::<Callbacks>()).linker else {
+            return;
+        };
+        let mut linker = linker.borrow_mut();
+        let kind = CStr::from_ptr(kind).to_bytes_with_nul();
+        let get = |key: &[u8]| lookup(props, key).unwrap_or_default();
+        if kind == pw::PW_TYPE_INTERFACE_Node {
+            linker.graph.nodes.push(GraphNode {
+                id,
+                name: get(pw::PW_KEY_NODE_NAME),
+                description: get(pw::PW_KEY_NODE_DESCRIPTION),
+            });
+        } else if kind == pw::PW_TYPE_INTERFACE_Port {
+            let Ok(node) = get(pw::PW_KEY_NODE_ID).parse() else {
+                return;
+            };
+            linker.graph.ports.push(GraphPort {
+                id,
+                node,
+                output: get(pw::PW_KEY_PORT_DIRECTION) == "out",
+                channel: get(pw::PW_KEY_AUDIO_CHANNEL),
+                name: get(pw::PW_KEY_PORT_NAME),
+                monitor: get(pw::PW_KEY_PORT_MONITOR) == "true",
+            });
+        } else if kind == pw::PW_TYPE_INTERFACE_Metadata
+            && get(pw::PW_KEY_METADATA_NAME) == "default"
+            && linker.metadata.is_null()
+        {
+            let (registry, object) = methods::<pw::pw_registry_methods>(linker.registry.cast());
+            let Some(bind) = registry.bind else {
+                return;
+            };
+            let metadata = bind(
+                object,
+                id,
+                pw::PW_TYPE_INTERFACE_Metadata.as_ptr().cast(),
+                pw::PW_VERSION_METADATA,
+                0,
+            );
+            if metadata.is_null() {
+                return;
+            }
+            linker.metadata = metadata;
+            let (methods, object) = methods::<pw::pw_metadata_methods>(metadata);
+            if let Some(add_listener) = methods.add_listener {
+                add_listener(object, &mut *linker.metadata_hook, &METADATA_EVENTS, data);
+            }
+        }
+    }
+}
+
+/// A global object left the graph.
+unsafe extern "C" fn on_global_remove(data: *mut c_void, id: u32) {
+    // SAFETY: as in `on_global`.
+    unsafe {
+        if let Some(linker) = &(*data.cast::<Callbacks>()).linker {
+            linker.borrow_mut().graph.remove(id);
+        }
+    }
+}
+
+/// A value in the `default` metadata: the default sink or source, as `{ "name": "<node.name>" }`.
+unsafe extern "C" fn on_metadata_property(
+    data: *mut c_void,
+    subject: u32,
+    key: *const c_char,
+    _kind: *const c_char,
+    value: *const c_char,
+) -> c_int {
+    // SAFETY: as in `on_global`; `key` and `value` are null or C strings valid for this call.
+    unsafe {
+        let Some(linker) = &(*data.cast::<Callbacks>()).linker else {
+            return 0;
+        };
+        if subject != pw::PW_ID_CORE || key.is_null() {
+            return 0;
+        }
+        let name = (!value.is_null())
+            .then(|| links::json_name(&CStr::from_ptr(value).to_string_lossy()))
+            .flatten();
+        let mut linker = linker.borrow_mut();
+        match CStr::from_ptr(key).to_bytes() {
+            b"default.audio.source" => linker.graph.default_source = name,
+            b"default.audio.sink" => linker.graph.default_sink = name,
+            _ => {}
+        }
+    }
+    0
+}
+
+/// A round trip finished: move linking on a stage.
+unsafe extern "C" fn on_core_done(data: *mut c_void, id: u32, seq: c_int) {
+    if id != pw::PW_ID_CORE {
+        return;
+    }
+    // SAFETY: as in `on_global`. Creating the links calls into PipeWire on its own thread.
+    unsafe {
+        let callbacks = &*data.cast::<Callbacks>();
+        let Some(linker) = &callbacks.linker else {
+            return;
+        };
+        let mut linker = linker.borrow_mut();
+        match linker.stage {
+            Stage::FirstSync(pending) if pending == seq => {
+                linker.stage = Stage::SecondSync(sync(linker.core));
+            }
+            Stage::SecondSync(pending) if pending == seq => {
+                let plan = links::plan(
+                    &linker.graph,
+                    pw::pw_filter_get_node_id(callbacks.filter),
+                    &linker.node_name,
+                    &linker.input_names,
+                    &linker.output_names,
+                    linker.connect,
+                );
+                let feedback = linker.connect == Connect::OwnOutputs;
+                for link in &plan.links {
+                    if let Err(e) = create_link(linker.core, link, feedback) {
+                        linker.errors.push(e.to_string());
+                    }
+                }
+                linker.descriptions = (plan.input_device, plan.output_device);
+                linker.stage = Stage::Linking(sync(linker.core));
+            }
+            Stage::Linking(pending) if pending == seq => {
+                linker.stage = Stage::Done;
+                let outcome = if linker.errors.is_empty() {
+                    Ok(linker.descriptions.clone())
+                } else {
+                    Err(format!(
+                        "PipeWire could not link the node: {}",
+                        linker.errors.join("; ")
+                    ))
+                };
+                callbacks.shared.set_links(outcome);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The server reported an error. While links are being made, it is about one of them.
+unsafe extern "C" fn on_core_error(
+    data: *mut c_void,
+    _id: u32,
+    _seq: c_int,
+    res: c_int,
+    message: *const c_char,
+) {
+    // SAFETY: as in `on_global`; `message` is null or a C string valid for this call.
+    unsafe {
+        let Some(linker) = &(*data.cast::<Callbacks>()).linker else {
+            return;
+        };
+        let mut linker = linker.borrow_mut();
+        if matches!(linker.stage, Stage::Linking(_)) {
+            let message = if message.is_null() {
+                std::io::Error::from_raw_os_error(-res).to_string()
+            } else {
+                CStr::from_ptr(message).to_string_lossy().into_owned()
+            };
+            linker.errors.push(message);
+        }
+    }
+}
+
+/// Asks PipeWire's `link-factory` for one link, owned by this client. `feedback` marks a link that
+/// closes a loop in the graph, so PipeWire schedules it as one.
+///
+/// # Safety
+///
+/// `core` is the live core, on the thread loop's thread.
+unsafe fn create_link(
+    core: *mut pw::pw_core,
+    link: &links::Link,
+    feedback: bool,
+) -> Result<(), BackendError> {
+    // SAFETY: `props` is valid until freed below; PipeWire copies the dictionary.
+    unsafe {
+        let props = properties(&[
+            (pw::PW_KEY_LINK_OUTPUT_NODE, &link.output_node.to_string()),
+            (pw::PW_KEY_LINK_OUTPUT_PORT, &link.output_port.to_string()),
+            (pw::PW_KEY_LINK_INPUT_NODE, &link.input_node.to_string()),
+            (pw::PW_KEY_LINK_INPUT_PORT, &link.input_port.to_string()),
+            (pw::PW_KEY_OBJECT_LINGER, "false"),
+            (
+                pw::PW_KEY_LINK_FEEDBACK,
+                if feedback { "true" } else { "false" },
+            ),
+        ])?;
+        let (methods, object) = methods::<pw::pw_core_methods>(core.cast());
+        let proxy = methods.create_object.map_or(ptr::null_mut(), |create| {
+            create(
+                object,
+                c"link-factory".as_ptr(),
+                pw::PW_TYPE_INTERFACE_Link.as_ptr().cast(),
+                pw::PW_VERSION_LINK,
+                &(*props).dict,
+                0,
+            )
+        });
+        pw::pw_properties_free(props);
+        if proxy.is_null() {
+            return Err(os_error("could not ask PipeWire for a link"));
+        }
+    }
+    Ok(())
+}
+
+/// The value of `key` (a NUL-terminated `PW_KEY_*`) in a dictionary, if present.
+///
+/// # Safety
+///
+/// `dict` is null or a valid dictionary.
+unsafe fn lookup(dict: *const spa::spa_dict, key: &[u8]) -> Option<String> {
+    if dict.is_null() {
+        return None;
+    }
+    let key = CStr::from_bytes_with_nul(key).ok()?;
+    // SAFETY: a valid dictionary holds `n_items` items whose keys and values are C strings or null.
+    unsafe {
+        let dict = &*dict;
+        if dict.items.is_null() {
+            return None;
+        }
+        let items = std::slice::from_raw_parts(dict.items, dict.n_items as usize);
+        items
+            .iter()
+            .find(|item| !item.key.is_null() && CStr::from_ptr(item.key) == key)
+            .filter(|item| !item.value.is_null())
+            .map(|item| CStr::from_ptr(item.value).to_string_lossy().into_owned())
     }
 }
 

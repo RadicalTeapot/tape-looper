@@ -31,7 +31,8 @@ tape-looper loopback-test        with a cable from output to input: measure the 
                                  check an overdubbed click lands within 1 ms (--save stores the trim)
 ```
 
-Every command takes `--input ID` and `--output ID` (for this run only), `--null` (no audio device) and
+Every command takes `--input ID` and `--output ID` (for this run only), `--connect` (Linux, below),
+`--null` (no audio device) and
 `--config PATH`. Through cargo: `cargo run -p app -- soak --minutes 30`.
 
 `--sim` runs on two simulated devices instead: separate clocks, joined by a simulated cable from the
@@ -50,13 +51,24 @@ needs a cable from an output to an input.
 On Linux there are no devices to pick: the app is one PipeWire node, "Tape Looper", with ports `in_L`,
 `in_R`, `out_L` and `out_R`. Patch them in qpwgraph, Helvum or Carla, or with `pw-link`, for example
 `pw-link "<source node>:capture_FL" "Tape Looper:in_L"` (`pw-link -o` and `pw-link -i` list the ports).
-Unpatched, the node still runs, on PipeWire's dummy driver. It asks for a 256-frame quantum
-(`period_frames` in the config file changes it) and follows the graph's sample rate. The PipeWire
-tests that need a running PipeWire are ignored by default:
-`cargo test -p backend pipewire -- --ignored --test-threads 1` (needs `pw-link`, from `pipewire-utils`).
+Or let the app link them itself at start, inputs from the default source and outputs to the default
+sink: `--connect` for one run, `"auto_connect": true` in the config file, or the checkbox in the
+window's settings. Unpatched, the node still runs, on PipeWire's dummy driver. It asks for a 256-frame
+quantum (`period_frames` in the config file changes it) and follows the graph's sample rate.
+
+`loopback-test --wire` links the node's outputs to its own inputs inside PipeWire, so it needs no cable
+and plays nothing. The click comes back exactly one graph cycle later (5.3 ms at 256 frames), a delay no
+port reports, so like Windows loopback capture it checks that the overdub lands where the measured round
+trip puts it and never saves the trim.
+
+The tests that need a running PipeWire are ignored by default:
+`cargo test -p backend pipewire -- --ignored --test-threads 1` (needs `pw-link`, from `pipewire-utils`;
+one test links a silent node to the default devices) and
+`cargo test -p app wire_inside -- --ignored` (the loopback test over the wire).
 
 Settings live in `%LOCALAPPDATA%\Tape Looper\config.json` (Windows) or `~/.config/tape-looper/config.json`
-(Linux): input and output device IDs, sample rate, period, and the latency trim in milliseconds.
+(Linux): input and output device IDs, sample rate, period, auto-connect (Linux), and the latency trim in
+milliseconds.
 
 ## Layout
 

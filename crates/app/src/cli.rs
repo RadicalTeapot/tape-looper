@@ -19,14 +19,18 @@ Commands:
       --seconds N   The same in seconds.
   loopback-test     With a cable from the output to the input, measure the round trip and check
                     that an overdubbed click lands within 1 ms of the original. On Windows,
-                    `--input loopback:<output ID>` needs no cable (see `devices`); it checks the
-                    overdub against the measured round trip and never saves the trim.
+                    `--input loopback:<output ID>` needs no cable (see `devices`); on Linux,
+                    `--wire` needs none either. Both check the overdub against the measured round
+                    trip and never save the trim.
       --save        Write the suggested latency trim to the config file.
+      --wire        Linux: link the node's outputs to its own inputs inside PipeWire.
       --loop-seconds N  Loop length for the test (default 2; the round trip must be under half).
 
 Options for every command:
   --input ID        Use this input device for this run (IDs from `tape-looper devices`).
   --output ID       Use this output device for this run.
+  --connect         Linux: link the node to the default input and output at start, for this run
+                    (the config file's `auto_connect` does it every run).
   --null            Use no audio device: silent input, discarded output.
   --sim             Use two simulated devices on separate clocks, with a cable from the
                     output back to the input. No audio device is touched.
@@ -66,6 +70,8 @@ pub enum Mode {
         save: bool,
         /// Loop length for the test, in seconds.
         loop_seconds: Option<f32>,
+        /// Link the node's outputs to its own inputs instead of using a cable (Linux).
+        wire: bool,
     },
 }
 
@@ -76,6 +82,8 @@ pub struct Options {
     pub input: Option<String>,
     /// Output device ID instead of the config file's.
     pub output: Option<String>,
+    /// Link the node to the default devices at start, whatever the config file says (Linux).
+    pub connect: bool,
     /// Which audio backend to run on.
     pub backend: BackendChoice,
     /// Config file instead of the usual one.
@@ -109,6 +117,7 @@ where
         Some("loopback-test") => Mode::LoopbackTest {
             save: false,
             loop_seconds: None,
+            wire: false,
         },
         Some(word) if !word.starts_with('-') => {
             return Err(CliError(format!("unknown command `{word}`")));
@@ -129,6 +138,7 @@ where
             ("-h" | "--help", _) => command = Mode::Help,
             ("--input", _) => options.input = Some(value("--input")?),
             ("--output", _) => options.output = Some(value("--output")?),
+            ("--connect", _) => options.connect = true,
             ("--config", _) => options.config = Some(PathBuf::from(value("--config")?)),
             ("--null", _) => set_backend(&mut options.backend, BackendChoice::Null)?,
             ("--sim", _) => {
@@ -152,11 +162,17 @@ where
                 *duration = Duration::from_secs_f64(number(&value("--seconds")?)?);
             }
             ("--save", Mode::LoopbackTest { save, .. }) => *save = true,
+            ("--wire", Mode::LoopbackTest { wire, .. }) => *wire = true,
             ("--loop-seconds", Mode::LoopbackTest { loop_seconds, .. }) => {
                 *loop_seconds = Some(number(&value("--loop-seconds")?)? as f32);
             }
             _ => return Err(CliError(format!("unexpected argument `{arg}`"))),
         }
+    }
+    if options.connect && matches!(command, Mode::LoopbackTest { wire: true, .. }) {
+        return Err(CliError(
+            "use either --connect or --wire: the wire takes the node's inputs".to_owned(),
+        ));
     }
     Ok(Cli { command, options })
 }
@@ -275,12 +291,28 @@ mod tests {
             cli.command,
             Mode::LoopbackTest {
                 save: true,
-                loop_seconds: Some(3.0)
+                loop_seconds: Some(3.0),
+                wire: false,
             }
         );
         assert_eq!(cli.options.input.as_deref(), Some("in-id"));
         assert_eq!(cli.options.output.as_deref(), Some("out-id"));
         assert_eq!(cli.options.config, Some(PathBuf::from("my.json")));
+    }
+
+    #[test]
+    fn connect_and_wire() {
+        assert!(parsed(&["soak", "--connect"]).options.connect);
+        assert!(parsed(&["--connect"]).options.connect);
+        assert!(!parsed(&["soak"]).options.connect);
+        assert_eq!(
+            parsed(&["loopback-test", "--wire"]).command,
+            Mode::LoopbackTest {
+                save: false,
+                loop_seconds: None,
+                wire: true,
+            }
+        );
     }
 
     #[test]
@@ -297,6 +329,8 @@ mod tests {
             &["--sim-drift-ppm", "3", "--null"],
             &["--sim-cable-ms", "-1"],
             &["--sim-drift-ppm", "fast"],
+            &["soak", "--wire"],
+            &["loopback-test", "--wire", "--connect"],
         ] {
             assert!(parse(args.iter().copied()).is_err(), "{args:?}");
         }

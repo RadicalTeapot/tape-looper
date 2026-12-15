@@ -63,9 +63,11 @@ pub fn run(cli: Cli) -> ExitCode {
         Mode::Window => run_window(&cli.options),
         Mode::Devices => report(list_devices(&cli.options)),
         Mode::Soak { duration } => report(run_soak(&cli.options, duration)),
-        Mode::LoopbackTest { save, loop_seconds } => {
-            report(run_loopback(&cli.options, save, loop_seconds))
-        }
+        Mode::LoopbackTest {
+            save,
+            loop_seconds,
+            wire,
+        } => report(run_loopback(&cli.options, save, loop_seconds, wire)),
     }
 }
 
@@ -82,7 +84,7 @@ fn report(outcome: Result<bool, String>) -> ExitCode {
 }
 
 /// The config file for this run, the path it came from, and any problem reading it. The command line's
-/// device choices override the file's but are not saved.
+/// device choices and `--connect` override the file's but are not saved.
 fn load_config(options: &Options) -> (Config, Option<PathBuf>, Option<String>) {
     let path = options.config.clone().or_else(Config::default_path);
     let (mut config, problem) = match &path {
@@ -98,12 +100,18 @@ fn load_config(options: &Options) -> (Config, Option<PathBuf>, Option<String>) {
     if options.output.is_some() {
         config.output_device = options.output.clone();
     }
+    if options.connect {
+        config.auto_connect = true;
+    }
     (config, path, problem)
 }
 
 fn backend_for(options: &Options) -> Result<Box<dyn AudioBackend>, String> {
     if options.backend == BackendChoice::System && !cfg!(any(windows, target_os = "linux")) {
         eprintln!("There is no audio backend for this OS; running with no audio device.");
+    }
+    if options.connect && !(cfg!(target_os = "linux") && options.backend == BackendChoice::System) {
+        eprintln!("--connect only links the PipeWire node on Linux; it changes nothing here.");
     }
     open_backend(options.backend).map_err(|e| format!("Could not open the audio system: {e}"))
 }
@@ -114,8 +122,8 @@ fn run_window(options: &Options) -> ExitCode {
         Ok(backend) => backend,
         Err(message) => return report(Err(message)),
     };
-    // Command-line device overrides are for one run: don't let the window save them.
-    let path = if options.input.is_some() || options.output.is_some() {
+    // Command-line overrides are for one run: don't let the window save them.
+    let path = if options.input.is_some() || options.output.is_some() || options.connect {
         None
     } else {
         path
@@ -151,7 +159,9 @@ fn list_devices(options: &Options) -> Result<bool, String> {
     if devices.is_empty() && options.backend == BackendChoice::System {
         println!(
             "On Linux there are no devices to pick: the app is one PipeWire node, \"{}\", with ports \
-             in_L, in_R, out_L and out_R. Patch them in qpwgraph, Helvum or Carla, or with pw-link.",
+             in_L, in_R, out_L and out_R. Patch them in qpwgraph, Helvum or Carla, or with pw-link, \
+             or let the app link them to the default input and output: `--connect` for one run, or \
+             \"auto_connect\": true in the config file.",
             backend::DEFAULT_NODE_NAME
         );
         return Ok(true);
@@ -204,7 +214,17 @@ fn run_soak(options: &Options, duration: std::time::Duration) -> Result<bool, St
     Ok(report.passed())
 }
 
-fn run_loopback(options: &Options, save: bool, loop_seconds: Option<f32>) -> Result<bool, String> {
+fn run_loopback(
+    options: &Options,
+    save: bool,
+    loop_seconds: Option<f32>,
+    wire: bool,
+) -> Result<bool, String> {
+    if wire && !(cfg!(target_os = "linux") && options.backend == BackendChoice::System) {
+        return Err("--wire links a PipeWire node to itself, so it needs Linux and no --null or \
+                    --sim. On Windows, use --input loopback:<output ID> (see `tape-looper devices`)."
+            .to_owned());
+    }
     let (mut config, path, problem) = load_config(options);
     if let Some(problem) = problem {
         eprintln!("{problem}");
@@ -214,6 +234,7 @@ fn run_loopback(options: &Options, save: bool, loop_seconds: Option<f32>) -> Res
     if let Some(seconds) = loop_seconds {
         test_options.loop_seconds = seconds;
     }
+    test_options.wire = wire;
     let report = loopback::run(backend.as_ref(), &config, &test_options, |line| {
         println!("{line}");
     })
@@ -221,7 +242,7 @@ fn run_loopback(options: &Options, save: bool, loop_seconds: Option<f32>) -> Res
     println!("{report}");
     if save && report.loopback_input {
         println!(
-            "Nothing saved: a trim measured through loopback capture does not apply to recording."
+            "Nothing saved: a trim measured through a loopback input does not apply to recording."
         );
     } else if save {
         let path = path.ok_or("No config file location on this machine; nothing saved.")?;

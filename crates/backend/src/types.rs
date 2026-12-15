@@ -55,6 +55,23 @@ pub struct DeviceInfo {
     pub sample_rates: Vec<u32>,
 }
 
+/// What a node in an audio graph (the Linux backend's PipeWire node) links its ports to when it
+/// starts. Backends that open devices themselves (WASAPI, the null and simulated backends) ignore it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Connect {
+    /// Nothing: the user patches the ports in a patchbay.
+    #[default]
+    Nothing,
+    /// Inputs from the default source (microphone, line in) and outputs to the default sink
+    /// (speakers, headphones), channel by channel (left with left). A mono device feeds, or is fed
+    /// by, every port.
+    DefaultDevices,
+    /// Each output port to the input port of the same channel on the same node: a cable inside the
+    /// graph, for `tape-looper loopback-test`. The input then hears exactly what the output played,
+    /// one graph cycle later (see [`StreamInfo::input_is_loopback`]).
+    OwnOutputs,
+}
+
 /// What the app asks a backend to open.
 ///
 /// The default asks for the system default devices, stereo in and out, at the output device's sample
@@ -84,6 +101,8 @@ pub struct StreamConfig {
     /// `period_frames` for the output on Windows, where cpal passes either one to WASAPI as the buffer
     /// size.
     pub output_buffer: Option<Duration>,
+    /// What to link the node's ports to at start (Linux only; other backends ignore it).
+    pub connect: Connect,
 }
 
 impl Default for StreamConfig {
@@ -96,6 +115,7 @@ impl Default for StreamConfig {
             sample_rate: None,
             period_frames: None,
             output_buffer: None,
+            connect: Connect::Nothing,
         }
     }
 }
@@ -119,9 +139,11 @@ pub struct StreamInfo {
     pub input_device: String,
     /// Name of the output device that was opened.
     pub output_device: String,
-    /// Whether the input is a loopback capture of an output device (Windows): it hears what that
-    /// output plays as Windows mixes it, not sound from outside. A round trip measured through it runs
-    /// through the Windows mixer and back rather than through the device's converters, so a latency
-    /// trim measured that way does not apply to recording.
+    /// Whether the input is a copy of the output made inside the OS's audio system rather than sound
+    /// from outside: a loopback capture of an output device on Windows (which hears that output as
+    /// Windows mixes it), or on Linux the node's outputs linked to its own inputs
+    /// ([`Connect::OwnOutputs`], which hears them one graph cycle later). A round trip measured through
+    /// it never passes the device's converters, and nothing reports its delay, so a latency trim
+    /// measured that way does not apply to recording.
     pub input_is_loopback: bool,
 }
