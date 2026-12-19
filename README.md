@@ -6,7 +6,8 @@ speed, reverse and loop points, mixed on one screen and shaped on its own.
 - Spec: [`docs/SPEC.md`](docs/SPEC.md) (copy of the [live spec doc](https://claude.ai/artifact/1eZTanCenHVmkvq3BdsD1F))
 - Notes for coding sessions: [`CLAUDE.md`](CLAUDE.md)
 - Status: POC 1 (audio plumbing). One track records, loops and overdubs, on Windows (WASAPI) and on
-  Linux (a PipeWire node). Hardware checks pending.
+  Linux (a PipeWire node). The 30-minute soaks pass on both OSes; the click check through a cable is
+  still to do on Windows.
 
 ## Build
 
@@ -67,8 +68,8 @@ one test links a silent node to the default devices) and
 `cargo test -p app wire_inside -- --ignored` (the loopback test over the wire).
 
 Settings live in `%LOCALAPPDATA%\Tape Looper\config.json` (Windows) or `~/.config/tape-looper/config.json`
-(Linux): input and output device IDs, sample rate, period, auto-connect (Linux), and the latency trim in
-milliseconds.
+(Linux): input and output device IDs, sample rate, period, output buffer (Windows, `output_buffer_ms`,
+20 ms by default), auto-connect (Linux), and the latency trim in milliseconds.
 
 ## Layout
 

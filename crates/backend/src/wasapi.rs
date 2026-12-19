@@ -36,6 +36,11 @@ const STANDARD_RATES: [u32; 6] = [44_100, 48_000, 88_200, 96_000, 176_400, 192_0
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Starts the ID of a loopback input: the output device's own ID follows.
 const LOOPBACK_PREFIX: &str = "loopback:";
+/// How much audio the output buffer holds when [`StreamConfig::output_buffer`] is `None`: two of the
+/// usual 10 ms shared-mode periods. With a single period, any callback that Windows wakes late is a
+/// dropout, and 2 to 3 ms driver stalls (Wi-Fi, ACPI) caused 2 to 20 of them in 30-minute soaks on a
+/// laptop; at 20 ms the same laptop soaked clean, riding out a callback 7 ms late.
+const DEFAULT_OUTPUT_BUFFER: Duration = Duration::from_millis(20);
 
 /// WASAPI shared mode on Windows, through `cpal`.
 ///
@@ -146,10 +151,7 @@ impl AudioBackend for WasapiBackend {
         let output_config = cpal::StreamConfig {
             channels: output_format.channels(),
             sample_rate: output_rate,
-            buffer_size: config.output_buffer.map_or(buffer_size, |duration| {
-                let frames = (duration.as_secs_f64() * f64::from(output_rate)).round();
-                BufferSize::Fixed(frames.clamp(1.0, f64::from(u32::MAX)) as u32)
-            }),
+            buffer_size: output_buffer_size(config, output_rate),
         };
         let output_name = output_device.to_string();
 
@@ -370,6 +372,19 @@ where
         .map_err(device_error)
 }
 
+/// The output buffer size to ask WASAPI for, at `rate`: [`StreamConfig::output_buffer`] if set, else
+/// [`DEFAULT_OUTPUT_BUFFER`] or `period_frames`, whichever is longer.
+fn output_buffer_size(config: &StreamConfig, rate: u32) -> BufferSize {
+    let frames = |duration: Duration| {
+        let frames = (duration.as_secs_f64() * f64::from(rate)).round();
+        frames.clamp(1.0, f64::from(u32::MAX)) as u32
+    };
+    BufferSize::Fixed(match config.output_buffer {
+        Some(duration) => frames(duration),
+        None => frames(DEFAULT_OUTPUT_BUFFER).max(config.period_frames.unwrap_or(0)),
+    })
+}
+
 /// Counts dropouts and flags lost devices. Runs on the stream's thread.
 fn on_stream_error(monitor: &Monitor, error: &cpal::Error, direction: Direction) {
     match error.kind() {
@@ -477,6 +492,28 @@ mod tests {
     use crate::{Process, StreamState};
     use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
     use std::thread;
+
+    #[test]
+    fn the_output_buffer_defaults_to_20_ms() {
+        let size = |output_buffer, period_frames| {
+            output_buffer_size(
+                &StreamConfig {
+                    output_buffer,
+                    period_frames,
+                    ..StreamConfig::default()
+                },
+                48_000,
+            )
+        };
+        assert_eq!(size(None, None), BufferSize::Fixed(960));
+        assert_eq!(size(None, Some(256)), BufferSize::Fixed(960), "never shallower");
+        assert_eq!(size(None, Some(2048)), BufferSize::Fixed(2048), "a longer period wins");
+        assert_eq!(
+            size(Some(Duration::from_millis(10)), Some(2048)),
+            BufferSize::Fixed(480),
+            "a set buffer wins over both"
+        );
+    }
 
     #[test]
     #[ignore = "uses the machine's audio devices"]

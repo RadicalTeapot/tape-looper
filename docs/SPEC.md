@@ -149,6 +149,7 @@ On Linux the app is one PipeWire node that handles input and output in a single 
 
 - Settings lists every input and every output device (WASAPI shared mode). The user picks one of each, plus sample rate and buffer size where the device allows. Choices are remembered by device ID, falling back to the system defaults.
 - Input and output are separate streams with separate callbacks. The input callback pushes into a lock-free ring buffer; the engine runs in the output callback and pulls its input from the ring.
+- **Output buffer:** callbacks come once per shared-mode period (usually 10 ms), but the output buffer holds 20 ms by default. With a single period, a callback that Windows wakes a few milliseconds late (a driver stall, such as Wi-Fi or ACPI on a laptop) is a dropout. The extra period costs 10 ms of output latency; `output_buffer_ms` in the config file changes it.
 - **Same device for both:** one clock, so a small fixed cushion in the ring is enough.
 - **Different devices:** two clocks, typically tens of ppm apart. At 50 ppm and 48 kHz the ring gains or loses 2.4 frames a second, so a 512-frame margin runs out in about 3.5 minutes. The fix is an adaptive resampler on the input whose ratio is steered by how full the ring is.
 - If a device disappears (a USB interface unplugged), tapes stay intact, the UI shows the loss, and audio restarts once the device or a replacement is chosen.
@@ -241,11 +242,15 @@ Goal: audio in, audio out, one loop, on both OSes.
 
 Exit criteria:
 
-- [ ] 30 minutes without xruns at a 256-frame quantum (Linux) and the default shared-mode period (Windows)
+- [x] 30 minutes without xruns at a 256-frame quantum (Linux) and the default shared-mode period (Windows)
 
     Linux: passed on 15 Dec 2026. 30 minutes at 256 frames and 48 kHz, 0 xruns, on one device (Studio 68c in and out) and on two (laptop mic in, Studio 68c out). The node also showed up and was patched in the graph as expected.
 
-- [ ] Windows with two different devices: 30 minutes without the ring running dry or overflowing
+    Windows: passed on 18 Dec 2026. 30 minutes at the default 10 ms shared-mode period (480 frames) and 48 kHz, 0 xruns, on one device (Studio 68c in and out), with Wi-Fi off and a 20 ms output buffer, now the Windows default. With a one-period buffer the same laptop had 2 xruns in 30 minutes with Wi-Fi off and 20 with it on: callbacks woken 2 to 3 ms late by driver stalls (Wi-Fi, ACPI and the kernel, per LatencyMon).
+
+- [x] Windows with two different devices: 30 minutes without the ring running dry or overflowing
+
+    Passed on 18 Dec 2026. 30 minutes with Studio 68c in and the laptop's Realtek speakers out, 20 ms output buffer: 0 xruns, 0 ring underruns or overflows, drift steady near −175 ppm. One output callback came 7.1 ms late and the buffer absorbed it.
 - [ ] A click overdubbed against an existing click lands within 1 ms of it after latency compensation
 
     Linux: passed on 15 Dec 2026 through a cable from Studio 68c output 1 to input 1. The click landed 1 frame (0.02 ms) from the original with a +2.1 ms trim; PipeWire's reported latency misses the interface's own delay, so the trim is needed. The `--wire` check inside PipeWire also passes.

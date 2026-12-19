@@ -94,12 +94,13 @@ pub struct StreamConfig {
     /// the PipeWire graph for (default 256 frames); the graph may still run shorter cycles if another
     /// node asks for them.
     pub period_frames: Option<u32>,
-    /// How much audio the output device's buffer holds, or `None` for the device default (Windows
-    /// only; other backends ignore it). WASAPI still calls back once per device period, so blocks stay
-    /// the same size; a deeper buffer lets a callback come later without the device running dry, at
-    /// the cost of as much output latency (which the measured latency includes). Overrides
-    /// `period_frames` for the output on Windows, where cpal passes either one to WASAPI as the buffer
-    /// size.
+    /// How much audio the output device's buffer holds (Windows only; other backends ignore it).
+    /// `None` means 20 ms, or `period_frames` if that is longer: two of the usual 10 ms shared-mode
+    /// periods, so a callback that Windows wakes a few milliseconds late is not a dropout. WASAPI still
+    /// calls back once per device period, so blocks stay the same size; a deeper buffer lets a callback
+    /// come later without the device running dry, at the cost of as much output latency (which the
+    /// measured latency includes). Overrides `period_frames` for the output on Windows, where cpal
+    /// passes either one to WASAPI as the buffer size.
     pub output_buffer: Option<Duration>,
     /// What to link the node's ports to at start (Linux only; other backends ignore it).
     pub connect: Connect,

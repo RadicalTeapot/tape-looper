@@ -40,10 +40,10 @@ pub struct Config {
     /// Device period in frames, or `None` for the device default (on Linux, the PipeWire quantum the
     /// node asks for, 256 frames by default).
     pub period_frames: Option<u32>,
-    /// How much audio the output device's buffer holds, in milliseconds, or `None` for the device
-    /// default (Windows only). Callbacks still come once per device period; a deeper buffer rides
-    /// out late callbacks (a dropout otherwise) and adds as much output latency. A value that is not
-    /// a positive number counts as `None`.
+    /// How much audio the output device's buffer holds, in milliseconds, or `None` for the default:
+    /// 20 ms, or `period_frames` if that is longer (Windows only). Callbacks still come once per
+    /// device period; a deeper buffer rides out late callbacks (a dropout otherwise) and adds as much
+    /// output latency. A value that is not a positive number counts as `None`.
     pub output_buffer_ms: Option<f32>,
     /// Linux only: link the PipeWire node's inputs to the default source and its outputs to the
     /// default sink when audio starts. Off, the ports are left for the user to patch.
@@ -222,7 +222,7 @@ mod tests {
             (stream.sample_rate, stream.period_frames),
             (None, Some(128))
         );
-        assert_eq!(stream.output_buffer, None, "the device default");
+        assert_eq!(stream.output_buffer, None, "the backend's default");
         assert_eq!(stream.connect, Connect::Nothing, "patched by hand");
     }
 
