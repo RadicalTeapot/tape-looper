@@ -7,3 +7,9 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+rtrb = "0.4.1"
+
+[dev-dependencies]
+assert_no_alloc = "1.1"
